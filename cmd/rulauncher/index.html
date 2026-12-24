@@ -1,0 +1,56 @@
+<!doctype html>
+<html lang="ru">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Лаунчер локального сервера</title>
+<style>
+body{font:16px system-ui,sans-serif;max-width:560px;margin:32px auto;padding:0 16px;background:#10202b;color:#e8f0f4}
+section{background:#1a2f3d;border-radius:10px;padding:16px;margin:12px 0}
+button,a.button{font:inherit;padding:10px 16px;margin:4px 4px 4px 0;border:0;border-radius:6px;background:#2f8f9d;color:#fff;cursor:pointer;text-decoration:none;display:inline-block}
+button:disabled{opacity:.4;cursor:default}
+input{font:inherit;width:100%;box-sizing:border-box;padding:8px;margin-bottom:8px}
+#message{min-height:1.5em}
+</style>
+<h1>Локальный сервер</h1>
+<p id="state">Проверяем…</p>
+<section>
+  <button data-action="start">Запустить сервер</button>
+  <button data-action="stop">Остановить</button>
+  <a class="button" id="admin" target="_blank" rel="noreferrer">Панель управления</a>
+</section>
+<section>
+  <label for="path">Путь к rf4_x64.exe</label>
+  <input id="path" placeholder="C:\Games\RF4\rf4_x64.exe">
+  <button data-action="game">Сохранить путь</button>
+  <button data-action="play">Играть</button>
+  <p>Перед первым запуском игры настройте hosts и сертификат: docs\setup.ru.md.</p>
+</section>
+<section><button data-action="backup">Сделать копию сохранений</button></section>
+<p id="message" role="status"></p>
+<script>
+const $ = id => document.getElementById(id);
+const token = location.hash.slice(1);
+let busy = false;
+async function call(action) {
+  const body = action === 'game' ? new URLSearchParams({path: $('path').value}) : undefined;
+  const res = await fetch('/' + action, {method: 'POST', headers: {'X-Token': token}, body});
+  if (!res.ok) throw new Error('Откройте ссылку из окна лаунчера');
+  const data = await res.json();
+  $('state').textContent = data.running === data.total ? 'Сервер работает' : data.running ? `Работает служб: ${data.running} из ${data.total}` : 'Сервер остановлен';
+  if (data.message) $('message').textContent = data.message;
+  if (!$('path').value && action === 'status') $('path').value = data.game;
+  $('admin').href = data.admin;
+}
+async function run(action) {
+  if (busy) return;
+  busy = true;
+  document.querySelectorAll('button').forEach(b => b.disabled = true);
+  if (action !== 'status') $('message').textContent = 'Подождите…';
+  try { await call(action); } catch (e) { $('message').textContent = e.message === 'Failed to fetch' ? 'Лаунчер закрыт' : e.message; }
+  document.querySelectorAll('button').forEach(b => b.disabled = false);
+  busy = false;
+}
+document.querySelectorAll('button').forEach(b => b.onclick = () => run(b.dataset.action));
+run('status');
+setInterval(() => call('status').catch(() => {}), 5000);
+</script>

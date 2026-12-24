@@ -49,3 +49,13 @@ Copy-Item config.example.yaml config.yaml
 ## Обновление и резервные копии
 
 Остановите сервер и скопируйте `data/`, `config.yaml` и `certs/`. Файлы `-wal` и `-shm` вручную не удаляйте.
+
+## Русский лаунчер
+
+1. Соберите сервер: `powershell -ExecutionPolicy Bypass -File .\build.ps1`.
+2. Положите `rulauncher.exe` в корень сервера, рядом с `config.example.yaml` и папкой `bin`.
+3. Запустите его: страница управления откроется в браузере.
+
+Собрать лаунчер из исходников: `go build -o rulauncher.exe ./cmd/rulauncher`.
+
+Лаунчер рассчитан на порты по умолчанию. Окно с ним не закрывайте, пока играете; выход по Ctrl+C останавливает сервер.
