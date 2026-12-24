@@ -1,0 +1,2317 @@
+package gameserver
+
+import (
+	"context"
+	"crypto/md5"
+	"database/sql"
+	_ "embed"
+	"encoding/json"
+	"fmt"
+	"hash/fnv"
+	"math"
+	"os"
+	"path/filepath"
+	"regexp"
+	"sort"
+	"strconv"
+	"strings"
+	"sync"
+	"time"
+	"unicode/utf8"
+
+	"rf4server/internal/proto"
+	"rf4server/internal/store"
+	"rf4server/internal/wiregen"
+)
+
+// 钓鱼经济域：鱼市 20/x、工坊修理 21/x、钓深 17/12、耐久衰减和蓝冠鱼命名。
+func registerEconMarket(d *Dispatch) {
+	d.Register(20, 1, hMarketRate)
+	d.Register(20, 2, hMarketSell)
+	d.Register(20, 3, hMarketLots)
+	d.Register(20, 4, hMarketSellOffer)
+	d.Register(21, 1, hWorkshopList)
+	d.Register(21, 2, hWorkshopDiag)
+	d.Register(21, 3, hWorkshopPreview) // 选择配件后的预览，不落库、不扣费
+	d.Register(21, 4, hWorkshopOrder)   // 确认支付；币种由请求 f2 指定
+	d.Register(17, 12, hRodSetDepth)
+	d.Register(17, 13, hRodSetClip)
+	d.Register(17, 14, hRodSetDrag)
+	d.Register(17, 15, hRodSetSpeed)
+}
+
+// ---------------------------------------------------------------------------
+// 鱼市计价
+// ---------------------------------------------------------------------------
+
+// silverRateSeedDivisor 将价值表中的第二列换算为银币/克。
+// 鱼市报价和 14/4 渔获展示共用同一除数。
+const silverRateSeedDivisor = 28.0
+
+// g1MarketRatio 是 1 档鱼按同鱼种 2 档价格折算时使用的比例。
+const g1MarketRatio = 0.45
+
+// marketRateFallback 返回未标定鱼种的银币/克速率。
+func marketRateFallback(grade int64) float64 {
+	switch grade {
+	case 1:
+		return 0.05
+	case 2:
+		return 0.10
+	case 3:
+		return 0.30
+	case 4:
+		return 0.50
+	}
+	return 0.1
+}
+
+// freshnessTiers 定义入护时长对应的新鲜度系数。
+var freshnessTiers = []struct {
+	cutoffHours float64
+	factor      float64
+}{
+	{24.0, 1.0}, {48.0, 0.8}, {72.0, 0.6}, {math.Inf(1), 0.4},
+}
+
+// fishRotSeconds 是鱼类腐败阈值，单位为秒。
+const fishRotSeconds = 86400.0
+
+// freshnessFactor 新鲜度系数（新鱼 1.0；阶梯衰减，floor 0.4）。
+func freshnessFactor(tsCaught, now float64) float64 {
+	if tsCaught <= 0 {
+		return 1.0
+	}
+	ageH := (now - tsCaught) / 3600.0
+	if ageH < 0 {
+		ageH = 0
+	}
+	for _, t := range freshnessTiers {
+		if ageH <= t.cutoffHours {
+			return t.factor
+		}
+	}
+	return freshnessTiers[len(freshnessTiers)-1].factor
+}
+
+// isFishRotten 判断鱼是否已过腐败阈值。20/1 的 f2 必须反映该状态。
+func isFishRotten(tsCaught, now float64) bool {
+	if tsCaught <= 0 {
+		return false
+	}
+	return now-tsCaught > fishRotSeconds
+}
+
+//go:embed assets/fish_market_prices.json
+var fishMarketPricesJSON []byte
+
+//go:embed assets/map_market_multipliers.json
+var mapMarketMultipliersJSON []byte
+
+//go:embed assets/map_price_multipliers.json
+var mapPriceMultipliersJSON []byte
+
+//go:embed assets/shop_repair_defs.json
+var shopRepairDefsJSON []byte
+
+// marketRatePerG 返回鱼市基础收购价（银币/克）。
+// 优先使用鱼种和档位速率，1 档可回退到 2 档比例，未标定鱼种使用默认速率。
+// 水域覆盖价由 marketSilverPerKgOverlay 单独处理。
+func marketRatePerG(species string, grade int64) float64 {
+	if grade < 1 {
+		grade = 1
+	}
+	if rate, ok := valueRates[vgKey{species, grade}]; ok && rate[1] > 0 {
+		return rate[1] / silverRateSeedDivisor
+	}
+	if grade == 1 {
+		if g2, ok := valueRates[vgKey{species, 2}]; ok && g2[1] > 0 {
+			return math.Round(g2[1]*g1MarketRatio/silverRateSeedDivisor*1e6) / 1e6
+		}
+	}
+	return marketRateFallback(grade) / silverRateSeedDivisor
+}
+
+// marketSilverPerKgOverlay 返回水域、鱼种和档位对应的银币/公斤覆盖价。
+// 目标水域的表值优先；缺失时按其他水域的表值和倍率折算。
+// 无可用数据或倍率未登记时返回 0，调用方回退到基础速率。
+func marketSilverPerKgOverlay(mapKey, fishKey string, grade int64) float64 {
+	overlayOnce.Do(loadMarketOverlay)
+	mapKey = normalizeMarketMapKey(mapKey)
+	if marketPriceTable == nil || len(marketPriceTable) == 0 {
+		return 0
+	}
+	if mapKey == "" || fishKey == "" {
+		return 0
+	}
+	pct := marketMapPct(mapKey)
+	if pct <= 0 {
+		return 0
+	}
+	g := strconv.FormatInt(grade, 10)
+	if g == "0" || g == "-" {
+		g = "1"
+	}
+	// 目标水域自己的表优先（避免被别的表的同种鱼顶掉）
+	order := []string{mapKey}
+	for k := range marketPriceTable {
+		if k != mapKey {
+			order = append(order, k)
+		}
+	}
+	for _, baseMap := range order {
+		rec := marketPriceTable[baseMap][fishKey]
+		if rec == nil {
+			continue
+		}
+		v, ok := rec[g]
+		if !ok || v <= 0 {
+			continue
+		}
+		basePct := marketMapPct(baseMap)
+		if basePct <= 0 {
+			continue // 缺少折算基准倍率时跳过该表
+		}
+		return v / basePct * pct
+	}
+	return 0
+}
+
+type marketOverlayMap map[string]map[string]map[string]float64
+
+var (
+	overlayOnce      sync.Once
+	marketPriceTable marketOverlayMap   // by_map[map][fish][gradeStr] = 银/kg
+	marketPctTable   map[string]float64 // by_map_key[map] = 倍率
+)
+
+func loadMarketOverlay() {
+	var prices struct {
+		ByMap map[string]map[string]map[string]float64 `json:"by_map"`
+	}
+	if err := json.Unmarshal(fishMarketPricesJSON, &prices); err == nil {
+		marketPriceTable = prices.ByMap
+	}
+	var mults struct {
+		ByMapKey map[string]struct {
+			MarketPct float64 `json:"market_pct"`
+		} `json:"by_map_key"`
+	}
+	if err := json.Unmarshal(mapMarketMultipliersJSON, &mults); err == nil {
+		marketPctTable = map[string]float64{}
+		for k, rec := range mults.ByMapKey {
+			marketPctTable[k] = rec.MarketPct
+		}
+	}
+}
+
+// normalizeMarketMapKey 把客户端的鱼市场景键（如 level_004_fishmarket）归一到
+// 价格表中的地图键（level_004_torfyanoe_ozero），否则覆盖价查不到会回退基础速率。
+func normalizeMarketMapKey(mapKey string) string {
+	if _, ok := marketPctTable[mapKey]; ok {
+		return mapKey
+	}
+	// 形如 level_004_fishmarket：地图键在前，场景后缀在后。
+	if strings.HasSuffix(mapKey, "_fishmarket") {
+		base := strings.TrimSuffix(mapKey, "_fishmarket")
+		for m := range marketPctTable {
+			if m == base || strings.HasPrefix(m, base+"_") {
+				return m
+			}
+		}
+		return mapKey
+	}
+	// 形如 fishmarket_012：编号在前，映射到 level_012_* 的地图键。
+	if strings.HasPrefix(mapKey, "fishmarket_") {
+		num := strings.TrimPrefix(mapKey, "fishmarket_")
+		for m := range marketPctTable {
+			if strings.HasPrefix(m, "level_"+num+"_") {
+				return m
+			}
+		}
+	}
+	return mapKey
+}
+
+// marketMapPct 返回水域鱼市价格倍率；未登记时返回 0。
+func marketMapPct(mapKey string) float64 {
+	overlayOnce.Do(loadMarketOverlay)
+	return marketPctTable[mapKey]
+}
+
+// marketPriceCentsForMap 计算单条鱼的鱼市报价（银币分）。
+// 优先使用水域覆盖价，未命中时使用基础速率，两者都乘以新鲜度。
+// marketDayForced 允许用环境变量 RF4_MARKET_DAY 覆盖鱼市日期（yyyyMMdd），
+// 仅用于验证每日价格波动；空值时使用真实 UTC 日期。读取发生在包初始化，
+// 计价路径不做文件 I/O。
+var marketDayForced = os.Getenv("RF4_MARKET_DAY")
+
+func marketDay(now float64) string {
+	if marketDayForced != "" {
+		return marketDayForced
+	}
+	return time.Unix(int64(now), 0).UTC().Format("20060102")
+}
+
+// dailyMarketFactor 返回按 UTC 日期与鱼种确定的每日价格系数，范围 0.95–1.05。
+// 同一鱼种在同一天内稳定，跨天重新取值，用于模拟鱼市日价波动。
+func dailyMarketFactor(species string, now float64) float64 {
+	day := marketDay(now)
+	h := fnv.New32a()
+	_, _ = h.Write([]byte(day))
+	_, _ = h.Write([]byte("|"))
+	_, _ = h.Write([]byte(species))
+	r := float64(h.Sum32()%10000) / 9999.0
+	return 0.95 + 0.10*r
+}
+
+func marketPriceCentsForMap(e *store.KeepnetEntry, now float64, mapKey string) int64 {
+	w := e.WeightG
+	if w < 1 {
+		w = 1
+	}
+	grade := e.Cat
+	if grade < 1 {
+		grade = 1
+	}
+	fresh := freshnessFactor(e.TS, now)
+	factor := dailyMarketFactor(e.Species, now)
+	if perKg := marketSilverPerKgOverlay(mapKey, e.Species, grade); perKg > 0 {
+		return int64(math.Max(1, math.Round(perKg*factor*(float64(w)/1000.0)*100*fresh)))
+	}
+	return int64(math.Max(1, math.Round(marketRatePerG(e.Species, grade)*factor*float64(w)*100*fresh)))
+}
+
+// marketPriceCents 在未指定地图时计算报价，地图路径应使用 marketPriceCentsForMap。
+func marketPriceCents(e *store.KeepnetEntry, now float64) int64 {
+	return marketPriceCentsForMap(e, now, "")
+}
+
+// levelKeyOfLoc 将地点名解析为鱼市价格表使用的水域键。
+func (s *Server) levelKeyOfLoc(ctx context.Context, uid int64, loc string) string {
+	loc = strings.TrimSpace(loc)
+	if strings.HasPrefix(loc, "level_") {
+		return loc
+	}
+	if s.DB != nil {
+		if lk := s.DB.ResolveLevelKey(ctx, loc); lk != "" {
+			return lk
+		}
+	}
+	if strings.HasPrefix(loc, "lvl2") {
+		return "level_002_kirzah_river"
+	}
+	if strings.HasPrefix(loc, "loc1") {
+		return "level_001_lake"
+	}
+	return s.currentLevel(uid)
+}
+
+// ---------------------------------------------------------------------------
+// 20/1 鱼市询价
+// ---------------------------------------------------------------------------
+
+// hMarketRate 处理 20/1：逐条返回 302 报价，包含鱼 GUID、银币分和腐败标志。
+// 未识别的 GUID 和已挂单的鱼会被跳过。
+func hMarketRate(ctx *Ctx) ([]byte, bool) {
+	srv := ctx.Sess.Srv
+	if !srv.requireDB(ctx) {
+		return nil, false
+	}
+	uid := ctx.Sess.Userid
+	cctx, cancel := ctx.Sess.newPushContext()
+	defer cancel()
+	now := float64(time.Now().Unix())
+	sellMapKey := srv.currentLevel(uid)
+	out := proto.Args(proto.S("111"))
+	rotten := 0
+	locked := srv.openMarketOfferFishSet(cctx, uid)
+	for _, g := range deepGUIDs(ctx.Tree) {
+		if locked[g] {
+			continue
+		}
+		e, err := srv.DB.KeepnetGet(cctx, uid, g)
+		if err != nil || e == nil {
+			continue
+		}
+		flag := int64(0)
+		if isFishRotten(e.TS, now) {
+			flag = 1
+			rotten++
+		}
+		// 鱼市按卖鱼时所在水域计价：同一批鱼在不同地图卖出，价格随该图倍率变化。
+		price := marketPriceCentsForMap(e, now, sellMapKey)
+		out.Items = append(out.Items, wiregen.MustMakeObj("jpmlmnfkbfn", map[int]*proto.Value{
+			0: proto.Guid(g),
+			1: proto.U64(uint64(price)),
+			2: proto.U32(uint32(flag)),
+		}))
+	}
+	ctx.Log.Info("20/1 询价", "条数", len(out.Items), "腐败", rotten)
+	body, err := proto.EncodeValue(out, ctx.Sess.Table())
+	if err != nil {
+		return nil, false
+	}
+	return body, true
+}
+
+// ---------------------------------------------------------------------------
+// 20/2 卖鱼（银币只在此处入账）
+// ---------------------------------------------------------------------------
+
+// hMarketSell 处理 20/2：移除护网鱼、增加银币并写流水，随后推送 2/1 和 4/21，
+// 最后返回 303 明细。
+func hMarketSell(ctx *Ctx) ([]byte, bool) {
+	srv := ctx.Sess.Srv
+	if !srv.requireDB(ctx) {
+		return nil, false
+	}
+	uid := ctx.Sess.Userid
+	cctx, cancel := ctx.Sess.newPushContext()
+	defer cancel()
+	now := float64(time.Now().Unix())
+	guids := uniqueStrings(deepGUIDs(ctx.Tree))
+
+	// 地图解析使用连接池，必须在事务前完成；事务内只重读护网行并核价。
+	// 鱼市按卖鱼时所在水域计价，与鱼的钓获地图无关。
+	sellMapKey := srv.currentLevel(uid)
+
+	type soldPair struct {
+		guid  string
+		price int64
+	}
+	var sold []soldPair
+	tx, err := beginEconomyTx(cctx, srv.DB)
+	if err != nil {
+		ctx.Log.Warn("20/2 开启事务失败", "err", err)
+		return []byte{0x0F}, true
+	}
+	defer func() { _ = tx.Rollback() }()
+
+	removed := make([]string, 0, len(guids))
+	total := int64(0)
+	for _, g := range guids {
+		e := &store.KeepnetEntry{}
+		err := tx.QueryRowContext(cctx, `
+			SELECT echo_guid, uid, COALESCE(species,''), COALESCE(name_zh,''), weight_g, length_m,
+			       cat, COALESCE(keep_loc,''), COALESCE(keep_spot,0), COALESCE(keep_bait,''),
+			       COALESCE(keep_level,''), COALESCE(ts,0)
+			FROM keepnet_items WHERE uid=? AND echo_guid=?`, uid, g).Scan(
+			&e.EchoGUID, &e.UID, &e.Species, &e.NameZh, &e.WeightG, &e.LengthM,
+			&e.Cat, &e.KeepLoc, &e.KeepSpot, &e.KeepBait, &e.KeepLevel, &e.TS)
+		if err == sql.ErrNoRows {
+			continue
+		}
+		if err != nil {
+			ctx.Log.Warn("20/2 读取护网失败", "guid", g, "err", err)
+			return []byte{0x0F}, true
+		}
+		var locked int
+		err = tx.QueryRowContext(cctx, `
+			SELECT 1 FROM market_offer WHERE fish_guid=? AND status='open' LIMIT 1`, g).Scan(&locked)
+		if err == nil {
+			ctx.Log.Warn("20/2 拒绝出售已挂单鱼", "guid", g)
+			return []byte{0x0F}, true
+		}
+		if err != sql.ErrNoRows {
+			ctx.Log.Warn("20/2 读取挂单锁失败", "guid", g, "err", err)
+			return []byte{0x0F}, true
+		}
+		mapKey := sellMapKey
+		price := marketPriceCentsForMap(e, now, mapKey)
+		sold = append(sold, soldPair{guid: g, price: price})
+		total += price
+		removed = append(removed, g)
+	}
+	if len(sold) > 0 {
+		if err := applyWalletTx(cctx, tx, uid, total, 0, "sell_fish", "", "",
+			fmt.Sprintf("%d fish", len(sold))); err != nil {
+			ctx.Log.Warn("20/2 入账失败", "err", err)
+			return []byte{0x0F}, true
+		}
+		for _, g := range removed {
+			deleted, derr := srv.DB.DeleteKeepnetTx(cctx, tx, uid, g)
+			if derr != nil {
+				ctx.Log.Warn("20/2 移除护网失败", "guid", g, "err", derr)
+				return []byte{0x0F}, true
+			}
+			if !deleted {
+				return []byte{0x0F}, true
+			}
+		}
+	}
+	if err := tx.Commit(); err != nil {
+		ctx.Log.Warn("20/2 提交失败", "err", err)
+		return []byte{0x0F}, true
+	}
+
+	if len(sold) > 0 {
+		st := srv.stateFor(uid)
+		st.mu.Lock()
+		kept := st.Keepnet[:0]
+		for _, k := range st.Keepnet {
+			if !containsGUID(removed, k.FishGUID) {
+				kept = append(kept, k)
+			}
+		}
+		st.Keepnet = kept
+		st.mu.Unlock()
+		ctx.Sess.Push2_1()
+		ctx.Sess.Push4_21(removed)
+		srv.retryCompletedCatchRecovery(ctx.Sess)
+		ctx.Log.Info("20/2 卖出", "条数", len(sold), "银分", total)
+	}
+	out := proto.Args(proto.S("112"))
+	for _, sp := range sold {
+		out.Items = append(out.Items, wiregen.MustMakeObj("iajmdfbjjel", map[int]*proto.Value{
+			0: proto.Guid(sp.guid),
+			1: proto.U64(uint64(sp.price)),
+			2: proto.U32(0),
+		}))
+	}
+	body, err := proto.EncodeValue(out, ctx.Sess.Table())
+	if err != nil {
+		return nil, false
+	}
+	return body, true
+}
+
+// ---------------------------------------------------------------------------
+// 20/3 鱼市分组列表
+// ---------------------------------------------------------------------------
+
+// hMarketLots 20/3 返回独立的咖啡厅收购需求。
+func hMarketLots(ctx *Ctx) ([]byte, bool) { return hCafeLots(ctx) }
+
+// ---------------------------------------------------------------------------
+// 20/4 挂单出售
+// ---------------------------------------------------------------------------
+
+// openMarketOfferFishSet 返回当前玩家处于 open 挂单中的鱼 GUID 集合。
+// 普通鱼市和咖啡厅都必须拒绝出售已锁定的鱼。
+func (s *Server) openMarketOfferFishSet(ctx context.Context, uid int64) map[string]bool {
+	out := map[string]bool{}
+	if s.DB == nil {
+		return out
+	}
+	offers, err := s.DB.ListMarketOffers(ctx, store.MarketOfferFilter{
+		SellerUID: uid, Status: store.MarketOfferOpen, Limit: 1000,
+	})
+	if err != nil {
+		s.log.Warn("读取鱼市挂单锁失败", "uid", uid, "err", err)
+		return out
+	}
+	for _, offer := range offers {
+		out[offer.FishGUID] = true
+	}
+	return out
+}
+
+func encodeMarketSellOfferResult(ctx *Ctx, priceCents int64, status uint32) ([]byte, bool) {
+	obj := wiregen.MustMakeObj("imhmlbejglk", map[int]*proto.Value{
+		0: proto.U64(uint64(priceCents)),
+		1: proto.U32(status),
+	})
+	body, err := proto.EncodeValue(obj, ctx.Sess.Table())
+	if err != nil {
+		return nil, false
+	}
+	return body, true
+}
+
+// hMarketSellOffer 20/4 交付咖啡厅订单，立即扣鱼并支付银币。
+func hMarketSellOffer(ctx *Ctx) ([]byte, bool) { return hCafeSubmit(ctx) }
+
+// ---------------------------------------------------------------------------
+// 工坊 21/x
+// ---------------------------------------------------------------------------
+
+// 修理费用的基础值（银币分和金币）。整件修理按可修零件数计价：典型渔轮
+// 本体加轮内 6 件共 7 件，半磨损整机价与旧版单槽位报价基本持平，零件越多越贵。
+const (
+	repairBaseCents    = 120
+	repairPerSlotCents = 30
+	repairGoldBase     = 1
+)
+
+// 修理倍率资产。shop_repair_defs.json 只保存修理店索引与品牌列；
+// 店铺只在其所属地图就是玩家当前地图时生效，未知地图回退到 1.0。
+type repairMapMultiplierRecord struct {
+	Repair       float64 `json:"repair"`
+	RepairBeluga float64 `json:"repair_beluga"`
+	RepairZeiman float64 `json:"repair_zeiman"`
+}
+
+type repairStoreDefinition struct {
+	Brands []string `json:"brands"`
+	MapKey string   `json:"map_key"`
+}
+
+var (
+	repairMultiplierOnce sync.Once
+	repairMapMultipliers map[string]repairMapMultiplierRecord
+	repairStoreDefs      map[string]repairStoreDefinition
+)
+
+func loadRepairMultipliers() {
+	var prices struct {
+		ByMapKey map[string]repairMapMultiplierRecord `json:"by_map_key"`
+	}
+	if err := json.Unmarshal(mapPriceMultipliersJSON, &prices); err != nil {
+		repairMapMultipliers = map[string]repairMapMultiplierRecord{}
+	} else {
+		repairMapMultipliers = prices.ByMapKey
+	}
+	var shops struct {
+		Stores map[string]repairStoreDefinition `json:"stores"`
+	}
+	if err := json.Unmarshal(shopRepairDefsJSON, &shops); err != nil {
+		repairStoreDefs = map[string]repairStoreDefinition{}
+	} else {
+		repairStoreDefs = shops.Stores
+	}
+}
+
+func positiveRepairMultiplier(v float64) (float64, bool) {
+	if v > 0 {
+		return v, true
+	}
+	return 0, false
+}
+
+// repairMultForMap 返回地图修理倍率。Beluga/Zeiman 品牌列优先，
+// 缺列时使用地图通用值，缺数据或非法值回退到 1.0。
+func repairMultForMap(mapKey string, brands []string) float64 {
+	repairMultiplierOnce.Do(loadRepairMultipliers)
+	rec, ok := repairMapMultipliers[mapKey]
+	if !ok {
+		return 1.0
+	}
+	brandSet := make(map[string]bool, len(brands))
+	for _, brand := range brands {
+		brandSet[strings.ToLower(strings.TrimSpace(brand))] = true
+	}
+	if brandSet["beluga"] {
+		if v, ok := positiveRepairMultiplier(rec.RepairBeluga); ok {
+			return v
+		}
+	}
+	if brandSet["zeiman"] {
+		if v, ok := positiveRepairMultiplier(rec.RepairZeiman); ok {
+			return v
+		}
+	}
+	if v, ok := positiveRepairMultiplier(rec.Repair); ok {
+		return v
+	}
+	return 1.0
+}
+
+// repairMultiplierForLocation 返回玩家当前地图的修理倍率。店铺只在其所属地图就是
+// 玩家当前地图时才提供品牌列；跨图或未知店铺一律按当前地图通用值，
+// 请求里的店铺名无法改写价格。
+func repairMultiplierForLocation(storeID, levelKey string) float64 {
+	repairMultiplierOnce.Do(loadRepairMultipliers)
+	levelKey = travelLevelKey(levelKey)
+	var brands []string
+	if def, ok := repairStoreDefs[strings.TrimSpace(storeID)]; ok && def.MapKey == levelKey {
+		brands = def.Brands
+	}
+	return repairMultForMap(levelKey, brands)
+}
+
+// repairCost 根据可修零件数、磨损和地图倍率计算修理费用，磨损因子下限为 25%。
+// 全新物品由调用方直接放行，不进入此计算。
+func repairCost(parts int, useGold bool, wear, mapMult float64) int64 {
+	n := parts
+	if n < 1 {
+		n = 1
+	}
+	if wear < 0 {
+		wear = 0
+	} else if wear > 1 {
+		wear = 1
+	}
+	factor := math.Max(0.25, wear)
+	if mapMult <= 0 {
+		mapMult = 1.0
+	}
+	if useGold {
+		return int64(math.Max(1, math.Round(repairGoldBase*factor*mapMult)))
+	}
+	return int64(math.Round(float64(repairBaseCents+repairPerSlotCents*n) * factor * mapMult))
+}
+
+// hWorkshopList 处理 21/1，返回修理面板所需的物品清单。
+//
+// 必须覆盖玩家的全部随身物品：客户端修理页选中的物品要在本响应里按 GUID 查
+// 修理信息，查不到就拿不到模型（详情空白）。满耐久物品同样返回，磨损记 0。
+func hWorkshopList(ctx *Ctx) ([]byte, bool) {
+	srv := ctx.Sess.Srv
+	if !srv.requireDB(ctx) {
+		return nil, false
+	}
+	cctx, cancel := ctx.Sess.newPushContext()
+	defer cancel()
+	rows, err := srv.DB.ListRepairItems(cctx, ctx.Sess.Userid)
+	if err != nil {
+		rows = nil
+	}
+	pending, err := ctx.Sess.workshopKeys(cctx)
+	if err != nil {
+		return nil, false
+	}
+	out := proto.Args(proto.S("144"))
+	for _, r := range rows {
+		// 在修时由物品树上的计时对象展示进度，避免同时标出待修零件。
+		var slots []uint32
+		if !pending[r.GUID] {
+			slots = workshopSlots(srv.repairPartsOf(cctx, r))
+		}
+		// f1 是完好度（1.0=全新）：客户端实测值为 0.9999x~1.0，不是磨损百分比，
+		// 发 1-durability 会把满耐久物品报成 0% 完好度，修理报价随之算错。
+		// 21/1 样本的 f2 固定为 4，与零件数无关。
+		condition := r.Durability
+		out.Items = append(out.Items, wiregen.MustMakeObj("ookkpknacja", map[int]*proto.Value{
+			0: proto.Guid(r.GUID),
+			1: proto.U32(proto.F32Bits(float32(condition))),
+			2: proto.U32(4),
+			3: proto.U32Arr(slots),
+		}))
+	}
+	body, err := proto.EncodeValue(out, ctx.Sess.Table())
+	if err != nil {
+		return nil, false
+	}
+	return body, true
+}
+
+// repairPart 是修理面板要展示的一个可修零件。
+type repairPart struct {
+	GUID string
+	NID  uint32  // 零件定义 numeric_id（内嵌子件，item 表里没有行）
+	Cat  uint32  // oinpmjophkh 物品品类（客户端按类别渲染零件行）
+	Cond float64 // 完好度 0..1，1=全新；只影响报价，不影响是否展示
+}
+
+// repairPartsOf 只收集装备本身的内嵌零件。
+func (s *Server) repairPartsOf(ctx context.Context, it *store.Item) []repairPart {
+	if it == nil {
+		return nil
+	}
+	fields, err := FieldsFromJSON(it.FieldsJSON)
+	if err != nil {
+		return nil
+	}
+	return s.workshopParts(ctx, it, fields)
+}
+
+func (s *Server) workshopParts(ctx context.Context, it *store.Item, fields []proto.Field) []repairPart {
+	s.projectLegacyReelBreak(ctx, it, fields)
+	var out []repairPart
+	seen := map[string]bool{}
+	hasWornPart := false
+	add := func(guid string, nid, cat uint32, cond float64) {
+		if guid == "" || seen[guid] {
+			return
+		}
+		seen[guid] = true
+		out = append(out, repairPart{GUID: guid, NID: nid, Cat: cat, Cond: cond})
+	}
+	catOf := func(numericID uint32) uint32 {
+		if def, derr := s.DB.GetItemDef(ctx, int64(numericID)); derr == nil && def != nil {
+			return uint32(def.Category)
+		}
+		return 0
+	}
+	condOf := func(v *proto.Value) float64 {
+		if v == nil || v.Kind != proto.KindObj {
+			return 1.0
+		}
+		// 摩擦片的权威状态是制动力 csDragForce，耐久字段只是它的显示镜像
+		// （见 degradeFrictionWasherFields）。只读镜像会让磨穿的摩擦片报成
+		// 100% 完好，与工单报价、客户端"损耗"显示自相矛盾。
+		if idx := fieldIdxByCS(v.Class, csDragForce); idx >= 0 && idx < v.FieldCount() {
+			if cur, present, _ := frictionWasherDrag(v); present {
+				if nidx := fieldIdxByCS(v.Class, csNumericID); nidx >= 0 && nidx < v.FieldCount() {
+					if def, derr := s.DB.GetItemDef(ctx, int64(u64Of(v.Fields[nidx].Num))); derr == nil &&
+						def != nil && def.Category == reelPartCatWasher {
+						if rated := itemDefF32(def, gearAttrDragMax) * it.Workmanship; rated > 0 {
+							return clampUnit(cur / float64(float32(rated)))
+						}
+					}
+				}
+			}
+		}
+		return reelChildDurability(v)
+	}
+	// 遍历所有 VAL 对象槽：竿的出厂部件在 f0~f2，渔线轮的组件在 f2~f14
+	// （线杯/轴承/摇把/油/摩擦片/曳力片…），统一按“有 guid 的子件”收集。
+	for i := 0; i < len(fields); i++ {
+		if fields[i].Op != "VAL" {
+			continue
+		}
+		child := fields[i].Val
+		if child == nil || child.Kind != proto.KindObj {
+			continue
+		}
+		gidx := fieldIdxByCS(child.Class, csGUID)
+		if gidx < 0 || gidx >= child.FieldCount() {
+			continue
+		}
+		g := child.Fields[gidx].Hex
+		if g == "" {
+			continue
+		}
+		var nid, cat uint32
+		if nidx := fieldIdxByCS(child.Class, csNumericID); nidx >= 0 && nidx < child.FieldCount() {
+			nid = uint32(u64Of(child.Fields[nidx].Num))
+			cat = catOf(nid)
+		}
+		if !workshopPartCategories[cat] {
+			continue
+		}
+		cond := condOf(child)
+		if cond < 1 {
+			hasWornPart = true
+		}
+		add(g, nid, cat, cond)
+	}
+	// 本体耐久是轮内零件的综合。正常有磨损零件时让客户端选具体零件，
+	// 只有内部零件都还满、但本体已经掉耐久时，才补一行本体修理入口；
+	// 有磨损零件时由具体零件修理恢复本体，避免重复报价。
+	if !hasWornPart {
+		if def, derr := s.DB.GetItemDefByItemID(ctx, it.ItemID); derr == nil && def != nil &&
+			def.Category == gearCatReel && it.Durability < 1 {
+			add(it.GUID, uint32(it.NumericID), uint32(gearCatReel), it.Durability)
+		}
+	}
+	return out
+}
+
+// ---- 工坊零件定价 / 替代件 / 订购 ----
+
+// workshopPartCategories 允许出现在工坊零件列表里的品类。
+// 4 竿柄 / 5 导环 / 7 轴承 / 8 线杯 / 9 摩擦片 / 10 轮油 /
+// 34 摇柄 / 52 齿轮 / 63 电机 / 81 引擎
+var workshopPartCategories = map[uint32]bool{
+	4: true, 5: true, 7: true, 8: true, 9: true, 10: true,
+	34: true, 52: true, 63: true, 81: true,
+}
+
+func priceObj(silver, gold int64) *proto.Value {
+	return wiregen.MustMakeObj("oifghenlghh", map[int]*proto.Value{
+		0: proto.U64(uint64(silver)),
+		1: proto.U64(uint64(gold)),
+	})
+}
+
+// partAlternatives 构造某零件的可替换件工单列表（官方 21/2 的 f5，hpopgbjohpk[]）。
+//
+// 官方每条工单：{新件 systemID, 旧件折抵价, 新件价格, 工时(游戏小时)}。
+// 兼容件来源：同品类（官方 UI 上"有 N 种可选的变体"就是这里的条目数）。
+// compatParts 读取 data/compat_parts.json 的精确兼容表：
+// {"轮子systemID": {"9": ["reef_fb_cnvEG70", ...]}}
+// 表里有的按表发；没有的回退到"同命名族"近似。
+var compatOnce sync.Once
+var compatTable map[string]map[string][]string
+
+// compatTablePath 依次尝试多个位置，避免服务端工作目录不同导致读不到。
+func compatTablePath() (string, bool) {
+	var cands []string
+	if p := os.Getenv("RF4_COMPAT_FILE"); p != "" {
+		cands = append(cands, p)
+	}
+	cands = append(cands,
+		"data/compat_parts.json", "server_data/compat_parts.json",
+		"../server_data/compat_parts.json", "../../server_data/compat_parts.json")
+	if exe, err := os.Executable(); err == nil {
+		dir := filepath.Dir(exe)
+		cands = append(cands,
+			filepath.Join(dir, "data", "compat_parts.json"),
+			filepath.Join(dir, "..", "data", "compat_parts.json"))
+	}
+	for _, p := range cands {
+		if _, err := os.Stat(p); err == nil {
+			return p, true
+		}
+	}
+	return "", false
+}
+
+// LoadCompatTable 启动时加载精确兼容表，返回条目数与来源路径。
+func (s *Server) LoadCompatTable() (int, string, error) {
+	compatOnce.Do(func() {})
+	compatTable = map[string]map[string][]string{}
+	path, ok := compatTablePath()
+	if !ok {
+		return 0, "", os.ErrNotExist
+	}
+	raw, err := os.ReadFile(path)
+	if err != nil {
+		return 0, path, err
+	}
+	if err := json.Unmarshal(raw, &compatTable); err != nil {
+		return 0, path, err
+	}
+	n := 0
+	for _, byCat := range compatTable {
+		for _, ids := range byCat {
+			n += len(ids)
+		}
+	}
+	return n, path, nil
+}
+
+// compatFor 返回该轮子该品类的替代型号。
+// found=true 表示表里有这台轮子（以表为准，缺的品类即"没有替代品"）；
+// found=false 才回退到命名前缀近似。
+func (s *Server) compatFor(reelItemID, category string) ([]string, bool) {
+	compatOnce.Do(func() {
+		if compatTable == nil {
+			compatTable = map[string]map[string][]string{}
+		}
+	})
+	byCat, ok := compatTable[reelItemID]
+	if !ok {
+		return nil, false
+	}
+	return byCat[category], true
+}
+
+func (s *Server) partAlternatives(ctx context.Context, reelItemID string, part repairPart, rates workshopRates) []*proto.Value {
+	nid := int64(part.NID)
+	if nid == 0 {
+		if row, err := s.DB.GetItemByGUID(ctx, part.GUID); err == nil && row != nil {
+			nid = row.NumericID
+		}
+	}
+	if nid == 0 {
+		return nil
+	}
+	def, derr := s.DB.GetItemDef(ctx, nid)
+	if derr != nil || def == nil || def.ItemID == "" {
+		return nil
+	}
+	out := make([]*proto.Value, 0, 32)
+	seen := map[string]bool{}
+	addJob := func(itemID string) {
+		if itemID == "" || seen[itemID] {
+			return
+		}
+		seen[itemID] = true
+		silver, gold := rates.line(itemID, def.Category, part.Cond, itemID == def.ItemID)
+		// 结算不抵扣旧件，不能在工单上虚报折抵金额。
+		comp := priceObj(0, 0)
+		price := priceObj(silver, gold)
+		out = append(out, wiregen.MustMakeObj("hpopgbjohpk", map[int]*proto.Value{
+			0: proto.StrVal(itemID),
+			1: comp,
+			2: price,
+			3: proto.U32(workshopLineHours),
+		}))
+	}
+	addJob(def.ItemID)
+	if def.Category == gearCatReel {
+		// 本体只允许修复，不允许把整只渔轮当作零件替换成另一型号。
+		return out
+	}
+	// 导环只允许同型号更换。竿坯不进入可选件列表。
+	if def.Category == reelPartCatGuides {
+		return out
+	}
+	// 轮油是通用保养耗材，不受轮子型号前缀限制。静态库中的各品质油均可
+	// 作为替代件，实际品质会进入服务端超载耐久计算。
+	if def.Category == 10 {
+		rows, qerr := s.DB.SQL.QueryContext(ctx, `
+			SELECT item_id FROM item_def WHERE category=10
+			ORDER BY CAST(json_extract(attrs_json,'$.obifdihmcfn') AS INTEGER), numeric_id`)
+		if qerr == nil {
+			var oils []string
+			for rows.Next() {
+				var id string
+				if err := rows.Scan(&id); err == nil {
+					oils = append(oils, id)
+				}
+			}
+			rows.Close()
+			reelBrand := ""
+			if reelDef, derr := s.DB.GetItemDefByItemID(ctx, reelItemID); derr == nil && reelDef != nil {
+				reelBrand = reelDef.Brand
+			}
+			// 品牌专用油排在同品质通用油前面，客户端工坊列表会优先展示
+			// 当前轮子最匹配的保养品；不匹配油仍保留可用性。
+			sort.SliceStable(oils, func(i, j int) bool {
+				mi := reelOilMatchFactor(reelItemID, reelBrand, oils[i])
+				mj := reelOilMatchFactor(reelItemID, reelBrand, oils[j])
+				if mi != mj {
+					return mi < mj
+				}
+				// 同一匹配档保持查询原有的品质/编号顺序。
+				return false
+			})
+			for _, id := range oils {
+				addJob(id)
+			}
+		}
+		return out
+	}
+	if ids, found := s.compatFor(reelItemID, strconv.FormatInt(def.Category, 10)); found {
+		for _, id := range ids {
+			addJob(id)
+		}
+		return out
+	}
+	// 回退：同品类 + 同命名族（取到最后一个 -/_ 的前缀）。
+	prefix := def.ItemID
+	if k := strings.LastIndexAny(prefix, "-_"); k >= 0 {
+		prefix = prefix[:k+1]
+	} else {
+		prefix = ""
+	}
+	if prefix != "" {
+		rows, qerr := s.DB.SQL.QueryContext(ctx,
+			`SELECT item_id FROM item_def WHERE category=? AND item_id LIKE ? ORDER BY numeric_id LIMIT 32`,
+			def.Category, prefix+"%")
+		if qerr == nil {
+			// 先把 id 收完再处理：addJob 里还会查定义/价格，
+			// 在结果集未关闭时复用同一连接会死锁。
+			var cands []string
+			for rows.Next() {
+				var id string
+				if err := rows.Scan(&id); err != nil {
+					continue
+				}
+				cands = append(cands, id)
+			}
+			rows.Close()
+			for _, id := range cands {
+				addJob(id)
+			}
+		}
+	}
+	return out
+}
+
+// childCategory 返回子件实例定义里的品类（oinpmjophkh），取不到返回 -1。
+func (s *Server) childCategory(ctx context.Context, v *proto.Value) int64 {
+	if v == nil || v.Kind != proto.KindObj {
+		return -1
+	}
+	nidx := fieldIdxByCS(v.Class, csNumericID)
+	if nidx < 0 || nidx >= v.FieldCount() {
+		return -1
+	}
+	n := u64Of(v.Fields[nidx].Num)
+	if def, err := s.DB.GetItemDef(ctx, int64(n)); err == nil && def != nil {
+		return def.Category
+	}
+	return -1
+}
+
+// childSystemID 返回子件定义里的 systemID（item_id），取不到返回空串。
+func (s *Server) childSystemID(ctx context.Context, v *proto.Value) string {
+	if v == nil || v.Kind != proto.KindObj {
+		return ""
+	}
+	nidx := fieldIdxByCS(v.Class, csNumericID)
+	if nidx < 0 || nidx >= v.FieldCount() {
+		return ""
+	}
+	n := u64Of(v.Fields[nidx].Num)
+	if def, err := s.DB.GetItemDef(ctx, int64(n)); err == nil && def != nil {
+		return def.ItemID
+	}
+	return ""
+}
+
+// buildPartInstance 按 systemID 构造一个装配子件实例（guid 由宿主 guid + key 稳定派生）。
+// 与 buildFactoryChild 同源，但不带"竿坯 2048 出厂位"，用于工坊换件。
+func (s *Server) buildPartInstance(ctx context.Context, host *store.Item, sysID, key string) (*proto.Value, error) {
+	def, err := s.DB.GetItemDefByItemID(ctx, sysID)
+	if err != nil || def == nil {
+		return nil, err
+	}
+	cls, ok := categoryWireClass[def.Category]
+	if !ok {
+		cls = struct {
+			Class  string
+			TypeID int64
+		}{fallbackWireClass, fallbackTypeID}
+	}
+	sum := md5.Sum([]byte(host.GUID + "|" + key))
+	childGUID := fmt.Sprintf("%x", sum)
+	obj, err := wiregen.MakeObj(cls.Class, nil)
+	if err != nil {
+		return nil, err
+	}
+	b := wireObjBuilder{class: cls.Class, obj: obj}
+	b.setGUID(childGUID)
+	b.setNumByCS(csNumericID, uint64(def.NumericID))
+	b.setNumByCS(csSlotEnum, 4)
+	s.applyDefAttrs(def, cls.Class, obj)
+	base := u64Of(firstNonNil(obj.Fields, fieldIdxByCS(cls.Class, csStateEnum)).Num)
+	if base == 0 {
+		if defBits, ok := defAttrU64(def, "hgaijieklek"); ok {
+			base = defBits
+		}
+	}
+	b.setFloatByCS(csWorkmanship, host.Workmanship)
+	b.setFloatByCS(csDurability, host.Durability)
+	if idx := fieldIdxByCS(cls.Class, csStateEnum); idx >= 0 {
+		obj.Fields[idx].Num = ptrU64(base | subMountFlag)
+	}
+	// 替换摩擦片时必须把定义中的实际制动力写进 147.f0；只写 numeric_id
+	// 会让客户端显示更换成功，但收到一个 0kg 摩擦片并一直等待有效模型。
+	if def.Category == 9 {
+		b.setFloatByCS(csDragForce, itemDefF32(def, gearAttrDragMax)*host.Workmanship)
+	}
+	if idx := fieldIdxByCS(cls.Class, csParent); idx >= 0 {
+		obj.Fields[idx].Hex = host.GUID
+	}
+	return obj, nil
+}
+
+// workshopSlots 只标记磨损品类，完整可选件由 21/2 返回。
+//
+// 响应字段 f3 在客户端是 oinpmjophkh[]（普通 u32 数组，marker 0x05）；
+// 若改成 typed_u32arr（0x07 带类型名）会解码成 kkeibjcmjnl，
+// 客户端强转 oinpmjophkh[] 时抛 InvalidCastException，整行作废。
+func workshopSlots(parts []repairPart) []uint32 {
+	out := make([]uint32, 0, len(parts))
+	for _, p := range parts {
+		if p.Cond < 1 {
+			out = append(out, p.Cat)
+		}
+	}
+	return out
+}
+
+func workshopMultiplier(ctx *Ctx) float64 {
+	storeID := ""
+	if ids := treeStrs(ctx.Tree); len(ids) > 0 {
+		storeID = ids[0]
+	}
+	return repairMultiplierForLocation(storeID, ctx.Sess.Srv.currentLevel(ctx.Sess.Userid))
+}
+
+// hWorkshopDiag 处理 21/2，返回物品诊断与可选工单。
+func hWorkshopDiag(ctx *Ctx) ([]byte, bool) {
+	srv := ctx.Sess.Srv
+	if !srv.requireDB(ctx) {
+		return nil, false
+	}
+	cctx, cancel := ctx.Sess.newPushContext()
+	defer cancel()
+	guid := ""
+	if gs := deepGUIDs(ctx.Tree); len(gs) > 0 {
+		guid = gs[0]
+	}
+	if guid == "" {
+		guid = "00000000000000000000000000000000"
+	}
+	comps := proto.Args(proto.S("143")) // 元素类 hlopebmchhp(poolccanfhd, type_id 504) 的 args code
+	_, err := ctx.Sess.workshopPending(ctx, guid)
+	if err != nil {
+		return nil, false
+	}
+	// 保留在修装备的诊断行和原始磨损，重复付款由 workshopOrder 拦截。
+	if row, rerr := srv.DB.GetItemByGUID(cctx, guid); rerr == nil && row != nil && row.UID == ctx.Sess.Userid {
+		book, priceErr := srv.workshopPrices(cctx)
+		if priceErr != nil {
+			ctx.Log.Warn("工坊价目读取失败", "err", priceErr)
+			return nil, false
+		}
+		rates := book.rates(row.ItemID, workshopMultiplier(ctx))
+		instant, err := workshopInstant(cctx, srv.DB.SQL)
+		if err != nil {
+			return nil, false
+		}
+		for _, p := range srv.repairPartsOf(cctx, row) {
+			jobs := srv.partAlternatives(cctx, row.ItemID, p, rates)
+			if instant {
+				for _, offer := range jobs {
+					offer.Fields[3].Num = ptrU64(0)
+				}
+			}
+			if len(jobs) == 0 {
+				continue
+			}
+			comps.Items = append(comps.Items, wiregen.MustMakeObj("hlopebmchhp", map[int]*proto.Value{
+				0: proto.Guid(p.GUID),
+				1: proto.U32(proto.F32Bits(float32(p.Cond))),
+				2: proto.U32(4), // 官方固定 4
+				// 金额只放在工单 f2。诊断行再填原件价时，PLS4 标价 27.84、合计仅 1。
+				3: priceObj(0, 0),
+				4: proto.U32(0),
+				// f5 = 可更换件工单列表（hpopgbjohpk[]），客户端据此显示
+				// "选择替代品（有 N 种可选的变体）"。
+				5: proto.Args(proto.S("146"), jobs...),
+			}))
+		}
+	}
+	obj := wiregen.MustMakeObj("mgjeoebmghh", map[int]*proto.Value{
+		0: proto.Guid(guid),
+		1: comps,
+	})
+	body, err := proto.EncodeValue(obj, ctx.Sess.Table())
+	if err != nil {
+		return nil, false
+	}
+	return body, true
+}
+
+// partOrder 是 21/3 请求里的一个换件条目。
+type partOrder struct {
+	Cat   uint32
+	SysID string
+}
+
+// workshopOrderSummary 把 21/4 的下单列表压成 "品类:systemID" 串，供对账日志定位。
+func workshopOrderSummary(orders []partOrder) string {
+	parts := make([]string, 0, len(orders))
+	for _, o := range orders {
+		parts = append(parts, fmt.Sprintf("%d:%s", o.Cat, o.SysID))
+	}
+	return strings.Join(parts, ",")
+}
+
+// workshopQuoteMatches 只接受与服务端价格接近的客户端报价，允许少量整数取整
+// 误差；实际扣费始终使用服务端价格，客户端无法通过伪造 f3 压价。
+func workshopQuoteMatches(clientCost, serverCost int64) bool {
+	if clientCost <= 0 {
+		return true
+	}
+	if serverCost < 0 {
+		return false
+	}
+	tolerance := serverCost / 20
+	if tolerance < 1 {
+		tolerance = 1
+	}
+	delta := clientCost - serverCost
+	if delta < 0 {
+		delta = -delta
+	}
+	return delta <= tolerance
+}
+
+// hWorkshopOrder 处理 21/4：扣费并登记工单，到期前仍返回原装备。
+//
+// 官方请求结构（抓包确认）：
+//
+//	args(524) [ workshopID,
+//	            nfmkdcbnkhp { itemGUID,
+//	                          args(503)[ {BYTE 品类, STR 新件 systemID} ... ],
+//	                          是否金币, 客户端报价 } ]
+func hWorkshopOrder(ctx *Ctx) ([]byte, bool) {
+	return workshopOrder(ctx, false)
+}
+
+func hWorkshopPreview(ctx *Ctx) ([]byte, bool) {
+	return workshopOrder(ctx, true)
+}
+
+func workshopOrder(ctx *Ctx, preview bool) ([]byte, bool) {
+	srv := ctx.Sess.Srv
+	if !srv.requireDB(ctx) {
+		return nil, false
+	}
+	cctx, cancel := ctx.Sess.newPushContext()
+	defer cancel()
+	req := parseWorkshopOrder(ctx.Tree)
+	if req == nil {
+		return nil, false
+	}
+
+	row, err := srv.DB.GetItemByGUID(cctx, req.itemGUID)
+	if err != nil || row == nil || row.UID != ctx.Sess.Userid {
+		return nil, false
+	}
+	if pending, err := ctx.Sess.workshopPending(ctx, row.GUID); err != nil {
+		ctx.Log.Warn("工坊读取工单失败", "err", err)
+		return nil, false
+	} else if pending {
+		return workshopCurrentItem(ctx, row, nil, 0)
+	}
+	parts := srv.loadWorkshopOrderParts(cctx, row)
+	if parts == nil {
+		return nil, false
+	}
+	totals := srv.applyWorkshopOrders(ctx, cctx, row, parts, req, preview)
+	if totals == nil {
+		return nil, false
+	}
+	if !totals.finishWorkshopQuote(ctx, row, parts, preview, req.useGold) {
+		return nil, false
+	}
+	costSilver, costGold := totals.silver, totals.gold
+	if !preview && !req.useGold && totals.wholeItemRepair && costSilver == 0 {
+		// 同型号零件已无需修复时返回持久化的装备快照，不提交零金额交易。
+		// 客户端仍按装备对象解析该响应，不能退回通用空列表。
+		out, err := srv.ItemToTree(cctx, row)
+		if err != nil {
+			return nil, false
+		}
+		body, err := proto.EncodeValue(out, ctx.Sess.Table())
+		return body, err == nil
+	}
+	if !preview {
+		if !srv.checkWorkshopPayment(ctx, cctx, req, costSilver, costGold) {
+			return nil, false
+		}
+	}
+
+	snapshot, preparedPerf := srv.buildWorkshopSnapshot(ctx, cctx, row, parts, totals.bodyRepair, preview)
+	if snapshot == nil {
+		return nil, false
+	}
+	if preview {
+		out, err := srv.ItemToTree(cctx, snapshot)
+		if err != nil {
+			return nil, false
+		}
+		body, err := proto.EncodeValue(out, ctx.Sess.Table())
+		return body, err == nil
+	}
+	return queueWorkshop(ctx, row, snapshot, preparedPerf, len(req.orders), costSilver, costGold, req.useGold)
+}
+
+type workshopOrderInput struct {
+	itemGUID   string
+	orders     []partOrder
+	useGold    bool
+	clientCost int64
+}
+
+func parseWorkshopOrder(tree *proto.Value) *workshopOrderInput {
+	if tree == nil || tree.Kind != proto.KindArgs || len(tree.Items) < 2 {
+		return nil
+	}
+	body := tree.Items[1]
+	if body == nil || body.Kind != proto.KindObj || body.FieldCount() < 2 {
+		return nil
+	}
+	gf := body.Field(0)
+	itemGUID := gf.GuidHex()
+	if itemGUID == "" {
+		return nil
+	}
+	var orders []partOrder
+	if lf := body.Field(1); lf.Val != nil && lf.Val.Kind == proto.KindArgs {
+		for _, it := range lf.Val.Items {
+			if it == nil || it.Kind != proto.KindObj || it.FieldCount() < 2 {
+				continue
+			}
+			cf := it.Field(0)
+			// 竿坯无法维修或更换。预览和确认都在修改任何部件前拒绝整单。
+			if cf.U32() == uint32(reelPartCatRodBlank) {
+				return nil
+			}
+			sf := it.Field(1)
+			if sf.Str == nil || *sf.Str == "" {
+				continue
+			}
+			orders = append(orders, partOrder{Cat: cf.U32(), SysID: *sf.Str})
+		}
+	}
+	if len(orders) == 0 {
+		return nil
+	}
+	useGold := false
+	if of := body.Field(2); of.Num != nil {
+		useGold = of.U32() != 0
+	}
+	clientCost := int64(0)
+	if cf := body.Field(3); cf.Num != nil {
+		clientCost = int64(cf.U64())
+	}
+	return &workshopOrderInput{itemGUID: itemGUID, orders: orders, useGold: useGold, clientCost: clientCost}
+}
+
+type workshopOrderParts struct {
+	fields      []proto.Field
+	isReel      bool
+	conditions  map[uint32]float64
+	guideBefore float64
+}
+
+func (srv *Server) loadWorkshopOrderParts(cctx context.Context, row *store.Item) *workshopOrderParts {
+	fields, ferr := FieldsFromJSON(row.FieldsJSON)
+	if ferr != nil {
+		return nil
+	}
+	itemDef, itemDefErr := srv.itemDefForRow(cctx, row)
+	isReel := itemDefErr == nil && itemDef != nil && itemDef.Category == gearCatReel
+	conditions := map[uint32]float64{}
+	for _, part := range srv.workshopParts(cctx, row, fields) {
+		conditions[part.Cat] = part.Cond
+	}
+	return &workshopOrderParts{fields: fields, isReel: isReel, conditions: conditions,
+		guideBefore: conditions[uint32(reelPartCatGuides)]}
+}
+
+type workshopOrderTotals struct {
+	rates                    workshopRates
+	silver, gold             int64
+	hasRepair, bodyRepair    bool
+	hasPartOrder, allRepairs bool
+	wholeItemRepair          bool
+}
+
+func (srv *Server) applyWorkshopOrders(ctx *Ctx, cctx context.Context, row *store.Item, parts *workshopOrderParts, req *workshopOrderInput, preview bool) *workshopOrderTotals {
+	fields, isReel, conditions := parts.fields, parts.isReel, parts.conditions
+	silver, gold := int64(0), int64(0)
+	book, priceErr := srv.workshopPrices(cctx)
+	if priceErr != nil {
+		ctx.Log.Warn("工坊价目读取失败", "err", priceErr)
+		return nil
+	}
+	rates := book.rates(row.ItemID, workshopMultiplier(ctx))
+	changed := false
+	hasRepair := false
+	bodyRepair := false
+	hasPartOrder := false
+	allRepairs := true
+	for _, o := range req.orders {
+		if isReel && o.Cat == uint32(gearCatReel) &&
+			(o.SysID == "" || strings.EqualFold(o.SysID, row.ItemID)) {
+			if !bodyRepair {
+				bodyRepair = true
+				hasRepair = true
+				changed = true
+			}
+			continue
+		}
+		hasPartOrder = true
+		idx := -1
+		for i := range fields {
+			if fields[i].Op != "VAL" || fields[i].Val == nil || fields[i].Val.Kind != proto.KindObj {
+				continue
+			}
+			if srv.childCategory(cctx, fields[i].Val) == int64(o.Cat) {
+				idx = i
+				break
+			}
+		}
+		if idx < 0 {
+			allRepairs = false
+			continue
+		}
+		// 同型号 = 修理（按品类和磨损计价）；不同型号 = 更换。
+		if installed := srv.childSystemID(cctx, fields[idx].Val); installed != "" &&
+			strings.EqualFold(installed, o.SysID) {
+			hasRepair = true
+			ch := fields[idx].Val
+			if didx := fieldIdxByCS(ch.Class, csDurability); didx >= 0 && didx < ch.FieldCount() {
+				old := reelChildDurability(ch)
+				if cond, ok := conditions[o.Cat]; ok {
+					old = cond
+				}
+				setReelChildDurability(ch, 1)
+				ps, _ := rates.line(installed, int64(o.Cat), old, true)
+				if old < 1 && ps <= 0 {
+					return nil
+				}
+				silver += ps
+				conditions[o.Cat] = 1
+			}
+			if isReel && o.Cat == uint32(reelPartCatWasher) {
+				def, derr := srv.DB.GetItemDefByItemID(cctx, installed)
+				if derr != nil || def == nil {
+					return nil
+				}
+				if _, present, idx := frictionWasherDrag(ch); present {
+					setWireFloat(ch.Fields, ch.Class, idx, itemDefF32(def, gearAttrDragMax)*row.Workmanship)
+				}
+			}
+			if !preview {
+				bumpCreatedTicks(ch.Fields, ch.Class)
+			}
+			changed = true
+			continue
+		}
+		allRepairs = false
+		def, derr := srv.DB.GetItemDefByItemID(cctx, o.SysID)
+		if derr != nil || def == nil || def.Category != int64(o.Cat) {
+			return nil
+		}
+		child, cerr := srv.buildPartInstance(cctx, row, o.SysID, fmt.Sprintf("part-%d", idx))
+		if cerr != nil || child == nil {
+			continue
+		}
+		// 沿用槽位实例 GUID，让客户端可通过 21/2 找到物品树中的型号。
+		oldChild := fields[idx].Val
+		if gi := fieldIdxByCS(oldChild.Class, csGUID); gi >= 0 && gi < oldChild.FieldCount() && oldChild.Fields[gi].Hex != "" {
+			if ni := fieldIdxByCS(child.Class, csGUID); ni >= 0 {
+				child.Fields[ni].Hex = oldChild.Fields[gi].Hex
+			}
+		}
+		// 全新件必须写满耐久：轮内零件耐久会聚合成本体那一格，换上去就缺耐久
+		// 等于给玩家装了一只坏件，本体永远抬不回来。
+		setReelChildDurability(child, 1)
+		if !preview {
+			// 同一槽位可能复用 GUID，子件也必须有更新的版本。
+			if ci := fieldIdxByCS(child.Class, csCreated); ci >= 0 {
+				old := fields[idx].Val
+				if oi := fieldIdxByCS(old.Class, csCreated); oi >= 0 {
+					child.Fields[ci].Num = ptrU64(old.Fields[oi].U64())
+				}
+			}
+			bumpCreatedTicks(child.Fields, child.Class)
+		}
+		fields[idx].Val = child
+		ps, pg := rates.line(o.SysID, def.Category, 1, false)
+		if (req.useGold && pg <= 0) || (!req.useGold && ps <= 0) {
+			return nil
+		}
+		silver += ps
+		gold += pg
+		changed = true
+	}
+	if !changed {
+		return nil
+	}
+	return &workshopOrderTotals{
+		rates: rates, silver: silver, gold: gold,
+		hasRepair: hasRepair, bodyRepair: bodyRepair,
+		hasPartOrder: hasPartOrder, allRepairs: allRepairs,
+	}
+}
+
+func (t *workshopOrderTotals) finishWorkshopQuote(ctx *Ctx, row *store.Item, parts *workshopOrderParts, preview, useGold bool) bool {
+	if t.bodyRepair {
+		// 本体行只在全部内件完好、仅本体掉耐久时出现。拒绝把本体修理与
+		// 内件订单组合，或在内件仍有磨损时直接恢复整轮耐久。
+		for cat, cond := range parts.conditions {
+			if cat == uint32(gearCatReel) {
+				continue
+			}
+			if t.hasPartOrder || cond < 1 {
+				ctx.Log.Warn("工坊修理：本体修理与未修内件冲突", "guid", shortGUID(row.GUID))
+				return false
+			}
+		}
+	}
+	if !preview && useGold && t.hasRepair {
+		ctx.Log.Warn("工坊修理：同型号修理仅支持银币支付", "guid", shortGUID(row.GUID))
+		return false
+	}
+	t.wholeItemRepair = t.bodyRepair || (t.hasPartOrder && t.allRepairs)
+	if t.bodyRepair && parts.isReel {
+		// 内部零件都满、只有本体掉耐久：只收本体这一格的钱。
+		ps, _ := t.rates.line(row.ItemID, gearCatReel, row.Durability, true)
+		t.silver += ps
+		t.gold = 0
+	}
+	return true
+}
+
+func (srv *Server) checkWorkshopPayment(ctx *Ctx, cctx context.Context, req *workshopOrderInput, costSilver, costGold int64) bool {
+	itemGUID, orders, useGold, clientCost := req.itemGUID, req.orders, req.useGold, req.clientCost
+	if useGold {
+		if costGold <= 0 {
+			ctx.Log.Warn("工坊换件：金币价格为 0，拒绝零金额交易", "item", shortGUID(itemGUID))
+			return false
+		}
+	} else if costSilver <= 0 {
+		ctx.Log.Warn("工坊换件：银币价格为 0，拒绝零金额交易", "item", shortGUID(itemGUID))
+		return false
+	}
+	// 客户端报价只作诊断：实际扣费始终使用服务端价格，客户端无法通过伪造
+	// f3 压价。客户端合计与服务端价不一致（旧件赎买、耗材、请求级费用等）
+	// 时记日志但不拒绝订单，避免把可用功能挡在报价校验上。
+	if clientCost > 0 {
+		quotedCost := costSilver
+		if useGold {
+			quotedCost = costGold
+		}
+		if !workshopQuoteMatches(clientCost, quotedCost) {
+			ctx.Log.Warn("工坊换件：客户端报价与服务端不一致，按服务端价格结算",
+				"item", shortGUID(itemGUID),
+				"client", clientCost, "server", quotedCost, "gold", useGold,
+				"orders", workshopOrderSummary(orders))
+		}
+	}
+	p, perr := srv.DB.EnsureProfile(cctx, ctx.Sess.Userid)
+	if perr != nil {
+		return false
+	}
+	if useGold {
+		if p.Gold < costGold {
+			ctx.Log.Info("工坊换件：金币不足", "balance", p.Gold, "cost", costGold)
+			return false
+		}
+	} else {
+		if p.Silver < costSilver {
+			ctx.Log.Info("工坊换件：银币不足", "balance", p.Silver, "cost", costSilver)
+			return false
+		}
+	}
+	return true
+}
+
+// 搏鱼会把整竿耐久压到导环耐久，钓获还会独立扣减整竿。修导环只能解除前者。
+func (srv *Server) rodDurabilityAfterGuideRepair(ctx context.Context, row *store.Item, parts *workshopOrderParts) (float64, error) {
+	before := parts.guideBefore
+	if row.Durability <= 0 || before <= 0 || before >= 1 || float32(row.Durability) > float32(before) {
+		return row.Durability, nil
+	}
+	guide, _, _, ok := srv.selectedReelPart(ctx, parts.fields, reelPartCatGuides)
+	guideLife := reelChildDurability(guide)
+	if !ok || guideLife <= before {
+		return row.Durability, nil
+	}
+	// 少数鱼竿没有竿坯出厂件，只靠导环参与整竿聚合；此时以满耐久作为上限。
+	blankLife := 1.0
+	if blank, _, _, ok := srv.selectedReelPart(ctx, parts.fields, reelPartCatRodBlank); ok {
+		blankLife = reelChildDurability(blank)
+		if blankLife <= before {
+			return row.Durability, nil
+		}
+	}
+	// 按尾磨损可能已被后续受力磨损盖住，不能只看当前整竿与导环的差值。
+	var wear float64
+	err := srv.DB.SQL.QueryRowContext(ctx, `
+		SELECT COALESCE(SUM(before_durability - after_durability), 0)
+		FROM item_damage_log WHERE item_guid=? AND uid=? AND event=? AND before_durability > after_durability`,
+		row.GUID, row.UID, damageEventWear).Scan(&wear)
+	if err != nil {
+		return 0, err
+	}
+	// 旧档若有损伤记录解释不了的额外损耗，保留原值。按子件的 F32 精度比较。
+	if float32(row.Durability+wear) < float32(before) {
+		return row.Durability, nil
+	}
+	return max(row.Durability, min(blankLife, guideLife, 1-wear)), nil
+}
+
+func (srv *Server) buildWorkshopSnapshot(ctx *Ctx, cctx context.Context, row *store.Item, parts *workshopOrderParts, bodyRepair, preview bool) (*store.Item, *store.ReelPerformance) {
+	fields, isReel := parts.fields, parts.isReel
+	newDurability := row.Durability
+	if row.WireClass == "cnolibojkao" {
+		life, err := srv.rodDurabilityAfterGuideRepair(cctx, row, parts)
+		if err != nil {
+			ctx.Log.Warn("工坊读取竿本体磨损失败", "err", err)
+			return nil, nil
+		}
+		if life > row.Durability {
+			newDurability = life
+			setWireFloat(fields, row.WireClass, fieldIdxByCS(row.WireClass, csDurability), life)
+		}
+		srv.appendFactoryPartsToRig(cctx, proto.Obj(row.WireClass, uint32(row.TypeID), fields...))
+	}
+	// 版本戳必须严格递增，否则客户端会忽略更新后的物品树，工作坊停在转圈状态。
+	if !preview {
+		bumpCreatedTicks(fields, row.WireClass)
+	}
+	fj, jerr := FieldsToJSON(fields)
+	if jerr != nil {
+		return nil, nil
+	}
+	// Use the updated parts when normalizing the snapshot before persistence.
+	snapshot := *row
+	snapshot.FieldsJSON = fj
+	if row.WireClass == "dgjinoebdop" && srv.canonicalizeReelStrength(cctx, &snapshot, fields) {
+		fj, jerr = FieldsToJSON(fields)
+		if jerr != nil {
+			return nil, nil
+		}
+	}
+	snapshot.FieldsJSON = fj
+	if isReel {
+		// 渔轮本体是内件聚合值：只有本体订单直接置满，其余场景由内件耐久重算。
+		if bodyRepair {
+			newDurability = 1.0
+		}
+	}
+	var preparedPerf *store.ReelPerformance
+	snapshot.Durability = newDurability
+	if isReel {
+		// 本体那一格是轮内零件的综合：换掉烧穿的摩擦片必须能把它抬回来，
+		// 否则“换件修好”永远修不好。先算好新本体和物理参数，再与扣费、
+		// 物品字段写库放进同一个事务，避免任何一步失败留下半套状态。
+		snapshot.Durability = newDurability
+		if body, ok := srv.reelBodyDurabilityInFields(cctx, &snapshot, fields); ok && !bodyRepair {
+			newDurability = body
+		}
+		snapshot.Durability = newDurability
+		var perfErr error
+		preparedPerf, perfErr = srv.buildReelPerformance(cctx, &snapshot)
+		if perfErr != nil {
+			ctx.Log.Warn("工坊换件：轮子物理参数计算失败", "guid", shortGUID(row.GUID), "err", perfErr)
+			return nil, nil
+		}
+	}
+	return &snapshot, preparedPerf
+}
+
+// hWorkshopRepair 构造 21/3 银币修理或 21/4 金币修理处理器。
+// 整件修理按物品树里的可修零件数与玩家当前地图倍率计价，服务端价格是唯一
+// 结算依据，客户端报价只作诊断。成功后耐久恢复为 1.0，渔轮内部零件一并
+// 恢复（计费已覆盖全部零件），并返回重建后的物品树。
+func hWorkshopRepair(useGold bool) Handler {
+	return func(ctx *Ctx) ([]byte, bool) {
+		srv := ctx.Sess.Srv
+		if !srv.requireDB(ctx) {
+			return nil, false
+		}
+		cctx, cancel := ctx.Sess.newPushContext()
+		defer cancel()
+		storeID, guid, slots, clientCost := parseRepairRequest(ctx.Tree)
+		if guid == "" {
+			return nil, false // 交给兜底链
+		}
+		row, err := srv.DB.GetItemByGUID(cctx, guid)
+		if err != nil || row == nil || row.UID != ctx.Sess.Userid {
+			ctx.Log.Info("修理：物品不存在", "guid", shortGUID(guid))
+			return nil, false
+		}
+		// 旧整件入口直接回满本体，鱼竿只能通过零件订单维修导环、手柄等。
+		if row.WireClass == "cnolibojkao" || row.WireClass == categoryWireClass[reelPartCatRodBlank].Class {
+			return nil, false
+		}
+		// 已完好则不必修理（避免白扣费）：回原物品状态
+		if row.Durability >= 1.0 {
+			ctx.Log.Info("修理：物品耐久已满", "guid", shortGUID(guid))
+			tree, terr := srv.ItemToTree(cctx, row)
+			if terr != nil {
+				return nil, false
+			}
+			body, berr := proto.EncodeValue(tree, ctx.Sess.Table())
+			if berr != nil {
+				return nil, false
+			}
+			return body, true
+		}
+		wear := 1.0 - row.Durability
+		// 计费只认服务端事实：零件数取自物品树的可修零件，倍率取自玩家当前地图。
+		// 请求里的槽位和店铺名只用于诊断，不参与定价。
+		partCount := len(srv.repairPartsOf(cctx, row))
+		if partCount < 1 {
+			partCount = 1
+		}
+		levelKey := srv.currentLevel(ctx.Sess.Userid)
+		mapMult := repairMultiplierForLocation(storeID, levelKey)
+		cost := repairCost(partCount, useGold, wear, mapMult)
+		if clientCost > 0 && !workshopQuoteMatches(clientCost, cost) {
+			// 客户端报价只作诊断：实际扣费始终是上面的服务端价格。
+			ctx.Log.Info("修理：客户端报价与服务端不一致，按服务端价格结算",
+				"guid", shortGUID(guid), "client", clientCost, "server", cost, "gold", useGold)
+		}
+		p, perr := srv.DB.EnsureProfile(cctx, ctx.Sess.Userid)
+		if perr != nil {
+			return nil, false
+		}
+		balance := p.Silver
+		if useGold {
+			balance = p.Gold
+		}
+		if balance < cost {
+			ctx.Log.Info("修理余额不足", "gold", useGold, "balance", balance, "cost", cost)
+			if useGold {
+				return nil, false // 金币不足时交给兜底链
+			}
+			// 21/3：回原物品状态（若可查）
+			tree, terr := srv.ItemToTree(cctx, row)
+			if terr != nil {
+				return nil, false
+			}
+			body, berr := proto.EncodeValue(tree, ctx.Sess.Table())
+			if berr != nil {
+				return nil, false
+			}
+			return body, true
+		}
+		// 先准备好物品树和轮子物理参数，再开启事务。store.DB 只有一个 SQLite
+		// 连接，事务内不能继续调用依赖 DB 的只读计算方法。
+		beforeDurability := row.Durability
+		fieldsJSON := row.FieldsJSON
+		snapshot := *row
+		snapshot.Durability = 1.0
+		var preparedPerf *store.ReelPerformance
+		// 整件修理覆盖全部可修零件，渔轮内部零件随本体一并恢复；计费零件数
+		// 已包含这些零件，不存在按单件价格修满整机的路径。
+		if def, derr := srv.itemDefForRow(cctx, row); derr == nil && def != nil && def.Category == gearCatReel {
+			fields, ferr := FieldsFromJSON(row.FieldsJSON)
+			if ferr != nil {
+				return nil, false
+			}
+			changed, ierr := srv.restoreReelInternalsInFields(cctx, row, fields)
+			if ierr != nil {
+				ctx.Log.Warn("修理：轮内零件恢复失败，本次修理未生效", "guid", shortGUID(guid), "err", ierr)
+				return nil, false
+			}
+			if changed {
+				bumpCreatedTicks(fields, row.WireClass)
+				fieldsJSON, ferr = FieldsToJSON(fields)
+				if ferr != nil {
+					return nil, false
+				}
+				snapshot.FieldsJSON = fieldsJSON
+				if srv.canonicalizeReelStrength(cctx, &snapshot, fields) {
+					fieldsJSON, ferr = FieldsToJSON(fields)
+					if ferr != nil {
+						return nil, false
+					}
+				}
+			}
+			snapshot.FieldsJSON = fieldsJSON
+			preparedPerf, perr = srv.buildReelPerformance(cctx, &snapshot)
+			if perr != nil {
+				ctx.Log.Warn("修理：轮子物理参数计算失败", "guid", shortGUID(row.GUID), "err", perr)
+				return nil, false
+			}
+		}
+		tx, terr := beginEconomyTx(cctx, srv.DB)
+		if terr != nil {
+			ctx.Log.Warn("修理：事务启动失败", "guid", shortGUID(guid), "err", terr)
+			return nil, false
+		}
+		committed := false
+		defer func() {
+			if !committed {
+				_ = tx.Rollback()
+			}
+		}()
+		silverDelta, goldDelta := -cost, int64(0)
+		if useGold {
+			silverDelta, goldDelta = 0, -cost
+		}
+		if err := applyWalletTx(cctx, tx, ctx.Sess.Userid, silverDelta, goldDelta,
+			"repair", "", guid, ""); err != nil {
+			ctx.Log.Warn("修理：扣费失败", "guid", shortGUID(guid), "err", err)
+			return nil, false
+		}
+		if err := srv.DB.UpdateItemFieldsTx(cctx, tx, guid, fieldsJSON, row.Qty,
+			1.0, row.Workmanship, row.RigGUID); err != nil {
+			ctx.Log.Warn("修理耐久写库失败", "guid", shortGUID(guid), "err", err)
+			return nil, false
+		}
+		if preparedPerf != nil {
+			if err := srv.DB.UpsertReelPerformanceTx(cctx, tx, *preparedPerf); err != nil {
+				ctx.Log.Warn("修理：轮子物理参数保存失败", "guid", shortGUID(row.GUID), "err", err)
+				return nil, false
+			}
+		}
+		if err := tx.Commit(); err != nil {
+			ctx.Log.Warn("修理：事务提交失败", "guid", shortGUID(guid), "err", err)
+			return nil, false
+		}
+		committed = true
+		row.FieldsJSON = fieldsJSON
+		row.Durability = 1.0
+		if err := srv.DB.AddItemDamageLog(cctx, store.ItemDamageLog{
+			UID: ctx.Sess.Userid, ItemGUID: guid, ItemID: row.ItemID, Event: damageEventRepair,
+			BeforeDurability: ptrFloat64(beforeDurability), AfterDurability: ptrFloat64(1.0),
+			DetailJSON: damageDetailJSON(map[string]any{"store": storeID, "cost": cost, "gold": useGold,
+				"parts": partCount, "client_quote": clientCost}),
+		}); err != nil {
+			ctx.Log.Warn("修理历史写库失败", "guid", shortGUID(guid), "err", err)
+		}
+		tree, terr := srv.ItemToTree(cctx, row)
+		if terr != nil {
+			return nil, false
+		}
+		body, berr := proto.EncodeValue(tree, ctx.Sess.Table())
+		if berr != nil {
+			return nil, false
+		}
+		ctx.Log.Info("修理完成", "guid", shortGUID(guid), "零件数", partCount,
+			"客户端槽位数", len(slots), "费用", cost, "金", useGold, "磨损前", 1.0-wear,
+			"店铺", storeID, "地图", levelKey, "倍率", mapMult)
+		return body, true
+	}
+}
+
+// parseRepairRequest 解析 21/3、21/4 请求。
+// 标准形状为 [str 物品GUID, obj(17510){GUID16, VAL 槽位, OPT 金币, U64 价格}]，
+// 同时接受 [store, Guid 物品, 槽位...] 扁平形状。storeID 与槽位只用于诊断日志，
+// 修理费由服务端按物品树和玩家地图计算。
+func parseRepairRequest(tree *proto.Value) (storeID, guid string, slots []int64, price int64) {
+	strs := treeStrs(tree)
+	if len(strs) > 0 {
+		if isHex32(strs[0]) {
+			guid = strs[0]
+		} else {
+			storeID = strs[0]
+		}
+	}
+	if req := findObj(tree, "nfmkdcbnkhp"); req != nil && req.FieldCount() >= 4 {
+		// f0 GUID16 物品 guid（非零覆盖）
+		if g := req.Field(0).Hex; g != "" && g != "00000000000000000000000000000000" {
+			guid = g
+		}
+		// f3 U64 客户端算好的修理费用
+		if f3 := req.Field(3); f3.Num != nil {
+			price = int64(f3.U64())
+		}
+		// f1 VAL 槽位数组（递归收集整数）
+		if f1 := req.Field(1); f1.Val != nil {
+			slots = deepInts(f1.Val)
+		}
+		if guid == "" {
+			if gs := deepGUIDs(tree); len(gs) > 0 {
+				guid = gs[0]
+			}
+		}
+		return
+	}
+	// 扁平形状兜底（GM 工具和测试使用）
+	if len(guid) == 0 {
+		if gs := deepGUIDs(tree); len(gs) > 0 {
+			guid = gs[0]
+		}
+	}
+	if len(slots) == 0 {
+		slots = deepInts(tree)
+	}
+	return
+}
+
+// deepInts 递归收集子树中的 u32/u64 整数。
+func deepInts(v *proto.Value) []int64 {
+	var out []int64
+	var walk func(x *proto.Value)
+	walk = func(x *proto.Value) {
+		if x == nil {
+			return
+		}
+		switch x.Kind {
+		case proto.KindU32, proto.KindU64:
+			out = append(out, int64(x.Num))
+		case proto.KindArgs, proto.KindValList, proto.KindArray, proto.KindU32Arr, proto.KindGuidArr:
+			for _, it := range x.Items {
+				walk(it)
+			}
+		case proto.KindObj:
+			for i := range x.Fields {
+				if x.Fields[i].Num != nil {
+					out = append(out, int64(u64Of(x.Fields[i].Num)))
+				}
+				if x.Fields[i].Val != nil {
+					walk(x.Fields[i].Val)
+				}
+			}
+		}
+	}
+	walk(v)
+	return out
+}
+
+// ---------------------------------------------------------------------------
+// 耐久衰减与修复
+// ---------------------------------------------------------------------------
+
+// wearPerCatch 定义每次成功钓获对各组件造成的耐久下降量。
+// 主线/前导没有按尾离散磨损；只保留断线/剪线按米数损耗和前导的搏鱼受力秒通道。
+var wearPerCatch = map[string]float64{
+	"rod":     0.0002, // 竿本体：结构件，磨损慢于线/钩
+	"line":    0.0,    // 主线/前导：官服对拍未见按尾扣耐久
+	"hook":    0.0,    // 鱼钩损耗走断钩事件，不按钓获渐进磨损
+	"bait":    0.0,    // 鱼饵是消耗品，由数量扣减而非耐久
+	"float":   0.0004, // 浮漂
+	"lure":    0.0008, // 路亚（反复抛投磨损）
+	"default": 0.0006, // 其它组件
+}
+
+// ---------------------------------------------------------------------------
+// 17/12 设钓深（handlers/fishing/17_12.py + item_factory.rod_rig_set_depth）
+// ---------------------------------------------------------------------------
+
+// hRodSetDepth 17/12（fire-and-forget，不回包）：竿实例 f5 钓棚深度（cm）落库
+// + 会话状态记忆（14/1 的 158.f2 深度透传用）。
+func hRodSetDepth(ctx *Ctx) ([]byte, bool) {
+	srv := ctx.Sess.Srv
+	rodGUID, depthCM := parseSetDepth(ctx.Tree)
+	if rodGUID == "" || depthCM <= 0 {
+		return nil, true
+	}
+	var row *store.Item
+	if srv.DB != nil {
+		pushCtx, cancelPush := ctx.Sess.newPushContext()
+		row = srv.ownedRodRow(pushCtx, ctx.Sess.Userid, rodGUID)
+		cancelPush()
+		if row == nil {
+			ctx.Log.Warn("17/12 竿不属于当前玩家，已忽略", "竿", shortGUID(rodGUID))
+			return nil, true
+		}
+	}
+	st := srv.fishingStateForRod(ctx.Sess.Userid, rodGUID)
+	st.mu.Lock()
+	if srv.DB != nil {
+		// 归属初检不能代替锁内重读：取竿/备抛可能刚刚修复了 f5。
+		pushCtx, cancelPush := ctx.Sess.newPushContext()
+		row = srv.ownedRodRow(pushCtx, ctx.Sess.Userid, rodGUID)
+		cancelPush()
+		saved := false
+		if row != nil {
+			pushCtx, cancelPush := ctx.Sess.newPushContext()
+			saved = srv.rodRigSetDepthRow(pushCtx, row, depthCM)
+			cancelPush()
+		}
+		if !saved {
+			st.mu.Unlock()
+			ctx.Log.Warn("17/12 竿钓深写入失败", "竿", shortGUID(rodGUID))
+			return nil, true
+		}
+	}
+	st.DepthCM = depthCM
+	st.mu.Unlock()
+	ctx.Log.Info("17/12 设置钓深", "竿", shortGUID(rodGUID), "深度cm", depthCM)
+	return nil, true
+}
+
+// hRodSetDrag 17/14（fire-and-forget）：渔轮摩擦档位上报。
+//
+// 报文形状与 17/13（轮管卡）相同：args(52) + 竿 guid + u32。客户端每次启动都回到默认值，
+// 是因为服务端没有把设定值记下来回填；这里按竿保存并写回钓组桩的第 6 个字段。
+func hRodSetDrag(ctx *Ctx) ([]byte, bool) {
+	srv := ctx.Sess.Srv
+	rodGUID, value := parseRodGuidInt(ctx.Tree)
+	if rodGUID == "" {
+		return nil, true
+	}
+	ctx.Log.Info("17/14 设置摩擦", "竿", shortGUID(rodGUID), "值", value)
+	if srv.DB != nil {
+		pushCtx, cancelPush := ctx.Sess.newPushContext()
+		err := srv.setOwnedRodSetting(pushCtx, ctx.Sess.Userid,
+			rodGUID, reelDragSettingKey, value, 6)
+		cancelPush()
+		if err != nil {
+			ctx.Log.Warn("17/14 摩擦档位保存失败", "竿", shortGUID(rodGUID), "err", err)
+		}
+	}
+	// 摩擦档位变了：本竿缓存的泄力/锁轮承力必须重取，当前锁轮过载段也从头重新爬升。
+	if st := srv.fishingStateForRod(ctx.Sess.Userid, rodGUID); st != nil {
+		st.mu.Lock()
+		st.reelWear.invalidate()
+		st.mu.Unlock()
+	}
+	return nil, true
+}
+
+// hRodSetSpeed 17/15（fire-and-forget）：路亚族收线速度档上报。
+//
+// 2026-11-07 抓包确认：调“收线速度”发 17/15（f5.f7），调“摩擦”发 17/14（f5.f6）。
+// 服务端此前没有 17/15 handler，速度值被直接丢弃，重新登录后回到默认。
+func hRodSetSpeed(ctx *Ctx) ([]byte, bool) {
+	srv := ctx.Sess.Srv
+	rodGUID, value := parseRodGuidInt(ctx.Tree)
+	if rodGUID == "" {
+		return nil, true
+	}
+	ctx.Log.Info("17/15 设置收线速度", "竿", shortGUID(rodGUID), "值", value)
+	uid := ctx.Sess.Userid
+	pushCtx, cancelPush := ctx.Sess.newPushContext()
+	defer cancelPush()
+	if srv.DB != nil {
+		// 防止外玩家的 GUID 绑定初始空状态。实际写入仍在事务内重验归属。
+		var owner int64
+		err := srv.DB.SQL.QueryRowContext(pushCtx, "SELECT uid FROM item WHERE guid=?", rodGUID).Scan(&owner)
+		if err != nil && err != sql.ErrNoRows {
+			ctx.Log.Warn("17/15 读取竿归属失败", "竿", shortGUID(rodGUID), "err", err)
+			return nil, true
+		}
+		if err == sql.ErrNoRows || owner != uid {
+			ctx.Log.Warn("17/15 竿不存在或不属于当前玩家", "竿", shortGUID(rodGUID))
+			return nil, true
+		}
+	}
+	// 同竿的事务提交和在线更新必须同序，备抛恢复也持有这把锁。
+	st := srv.fishingStateForRod(uid, rodGUID)
+	st.mu.Lock()
+	if srv.DB != nil {
+		if err := srv.setOwnedRodSetting(pushCtx, uid, rodGUID, reelSpeedSettingKey, value, 7); err != nil {
+			st.mu.Unlock()
+			ctx.Log.Warn("17/15 收线速度保存失败", "竿", shortGUID(rodGUID), "err", err)
+			return nil, true
+		}
+	}
+	st.ReelSetting = value
+	st.mu.Unlock()
+	srv.resumeFishingState(st)
+	return nil, true
+}
+
+// ownedRodRow 返回属于 uid 的竿实例行；竿不存在或归属不符时返回 nil。
+func (s *Server) ownedRodRow(ctx context.Context, uid int64, rodGUID string) *store.Item {
+	if s == nil || s.DB == nil {
+		return nil
+	}
+	row, err := s.DB.GetItemByGUID(ctx, rodGUID)
+	if err != nil || row == nil || row.UID != uid {
+		return nil
+	}
+	return row
+}
+
+// setOwnedRodSetting 取得写锁后重读本人的竿，设置表和已有钓组字段一起提交。
+func (s *Server) setOwnedRodSetting(ctx context.Context, uid int64, rodGUID, key string, value int64, fieldIdx int) error {
+	tx, err := beginRigTx(ctx, s.DB)
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback()
+	row, err := getOwnedItemTx(ctx, tx, uid, rodGUID)
+	if err == sql.ErrNoRows {
+		return fmt.Errorf("竿不存在或不属于当前玩家: %w", err)
+	}
+	if err != nil {
+		return fmt.Errorf("读取竿实例: %w", err)
+	}
+	if err := s.DB.UpsertRodSettingTx(ctx, tx, rodGUID, key, strconv.FormatInt(value, 10)); err != nil {
+		return fmt.Errorf("写入 rod_setting: %w", err)
+	}
+	if err := s.rodRigSetField(ctx, tx, row, fieldIdx, value); err != nil {
+		return fmt.Errorf("更新竿实例 f5.f%d: %w", fieldIdx, err)
+	}
+	if err := tx.Commit(); err != nil {
+		return fmt.Errorf("提交竿设置: %w", err)
+	}
+	return nil
+}
+
+// 存量竿可能没有 f5 或对应档位，保留设置表供 defaultRig153 恢复。
+func (s *Server) rodRigSetField(ctx context.Context, tx *sql.Tx, row *store.Item, fieldIdx int, value int64) error {
+	fields, err := FieldsFromJSON(row.FieldsJSON)
+	if err != nil {
+		return err
+	}
+	field := rigF5Field(fields, row.WireClass)
+	if field == nil {
+		return nil
+	}
+	if field.Op != "VAL" {
+		return fmt.Errorf("钓组字段类型异常: %q", field.Op)
+	}
+	stored := field.Val
+	if stored == nil || stored.Kind == proto.KindNull {
+		return nil
+	}
+	if stored.Kind != proto.KindObj {
+		return fmt.Errorf("钓组对象类型异常: %q", stored.Kind)
+	}
+	if len(stored.Fields) <= fieldIdx {
+		return nil
+	}
+	if op := stored.Fields[fieldIdx].Op; op != "U32" {
+		return fmt.Errorf("档位字段类型异常: %q", op)
+	}
+	stored.Fields[fieldIdx].Num = ptrU64(uint64(value))
+	return updateItemFieldsTx(ctx, s.DB, tx, row, fields)
+}
+
+// hRodSetClip 17/13（fire-and-forget）：记录轮管卡米数，0 表示关闭。
+func hRodSetClip(ctx *Ctx) ([]byte, bool) {
+	srv := ctx.Sess.Srv
+	rodGUID, clipM := parseRodGuidInt(ctx.Tree)
+	if rodGUID == "" {
+		return nil, true
+	}
+	clipM = clampReelClipM(clipM)
+	ctx.Log.Info("17/13 设置轮管卡", "竿", shortGUID(rodGUID), "卡米", clipM)
+	if srv.DB != nil {
+		pushCtx, cancelPush := ctx.Sess.newPushContext()
+		row := srv.ownedRodRow(pushCtx, ctx.Sess.Userid, rodGUID)
+		cancelPush()
+		if row == nil {
+			ctx.Log.Warn("17/13 竿不属于当前玩家，已忽略", "竿", shortGUID(rodGUID))
+			return nil, true
+		}
+		pushCtx, cancelPush = ctx.Sess.newPushContext()
+		_ = srv.DB.UpsertRodSetting(pushCtx, rodGUID, reelClipSettingKey, strconv.FormatInt(clipM, 10))
+		cancelPush()
+		pushCtx, cancelPush = ctx.Sess.newPushContext()
+		saved := srv.rodRigSetClipRow(pushCtx, row, clipM)
+		cancelPush()
+		if !saved {
+			ctx.Log.Info("17/13 竿实例无钓组字段，仅记竿设置", "竿", shortGUID(rodGUID))
+		} else {
+			// 客户端贴卡截停读竿树 153.f5：设卡后必须把更新后的竿树推回，
+			// 否则客户端拿着登录时的陈旧卡米数，卡线形同虚设
+			// （2026-11-19 实机实证：卡 8 后抛 11.46 落 11.39m，未截停）。
+			// 17/13 不回包（expect=false），sendRequestResult 对该路径不执行
+			// afterResponse 回调——必须直接推，不能走 ctx.AfterResponse。
+			ctx.Sess.Push4_22ItemGUIDs([]string{row.GUID})
+		}
+	}
+	return nil, true
+}
+
+// rodRigSetClipRow 更新已校验归属的竿实例 153.f5 轮管卡米数，保留其他钓组状态。
+func (s *Server) rodRigSetClipRow(ctx context.Context, row *store.Item, clipM int64) bool {
+	fields, err := FieldsFromJSON(row.FieldsJSON)
+	if err != nil {
+		return false
+	}
+	field := rigF5Field(fields, row.WireClass)
+	if field == nil {
+		return false
+	}
+	stored := field.Val
+	if stored == nil || stored.Kind != proto.KindObj {
+		stored = nil
+	}
+	comps := rigCompsOf(stored)
+	name, curType := s.resolveRigIdentityForWrite(ctx, s.DB.SQL, stored, row, keepRigNameIfPresent)
+	depth := rigF5Depth(stored, name, curType)
+	field.Op = "VAL"
+	field.Val = rigF5Rebuild(stored, name, curType, comps, depth, clipM)
+	s.saveItemFields(ctx, row, fields)
+	return true
+}
+
+// parseSetDepth 异构混合扫描（guid/u32 顺序敏感；17_12.py 的 raw_all 逃生舱）：
+// 顶层第一个 guid = 竿，第一个 u32/i32 = 深度 cm。
+func parseRodGuidInt(tree *proto.Value) (rodGUID string, value int64) {
+	if tree == nil || tree.Kind != proto.KindArgs {
+		return
+	}
+	gotInt := false
+	for _, it := range tree.Items {
+		if it == nil {
+			continue
+		}
+		switch it.Kind {
+		case proto.KindGuid:
+			if it.Hex != "" && rodGUID == "" {
+				rodGUID = it.Hex
+			}
+		case proto.KindU32, proto.KindU64:
+			if !gotInt {
+				value = int64(it.Num)
+				gotInt = true
+			}
+		}
+	}
+	return
+}
+
+func parseSetDepth(tree *proto.Value) (rodGUID string, depthCM int64) {
+	return parseRodGuidInt(tree)
+}
+
+// rodRigSetDepthRow 设置已校验归属的竿实例 f5 钓棚深度（厘米）并落库。
+// 组件表和钓组类型保持不变；f5 缺失时先按竿型派生默认钓组。
+func (s *Server) rodRigSetDepthRow(ctx context.Context, row *store.Item, depthCM int64) bool {
+	fields, err := FieldsFromJSON(row.FieldsJSON)
+	if err != nil {
+		return false
+	}
+	field := rigF5Field(fields, row.WireClass)
+	if field == nil {
+		return false // 不是竿类（无钓组字段）：不动它
+	}
+	stored := field.Val
+	if stored == nil || stored.Kind != proto.KindObj {
+		stored = nil
+	}
+	comps := rigCompsOf(stored)
+	name, curType := s.resolveRigIdentityForWrite(ctx, s.DB.SQL, stored, row, keepRigNameIfPresent)
+	field.Op = "VAL"
+	field.Val = rigF5Rebuild(stored, name, curType, comps, depthCM, rigClipOf(stored))
+	return s.saveItemFields(ctx, row, fields) == nil
+}
+
+// ---------------------------------------------------------------------------
+// 蓝冠命名校验（systems/named_fish.py；14/6 的落库流程在 econ.go fishingRelease）
+// ---------------------------------------------------------------------------
+
+// superTrophyGrade 超级奖杯（蓝冠）= dohoaehalpj grade 4。
+const superTrophyGrade = 4
+
+// maxFishNameLen 名字长度上限（客户端输入框 + 服务端护栏，取保守值）。
+const maxFishNameLen = 32
+
+var (
+	fishNameStripRe  = regexp.MustCompile(`[.\-_0-9\s]`)
+	fishNameLatinRe  = regexp.MustCompile(`[a-zA-Z]`)
+	fishNameCyrillic = regexp.MustCompile("[\u0400-\u04FF]")
+)
+
+// validateFishName 按客户端规则校验鱼名：
+// 去掉 . -_ 空格 数字 后，剩余字符必须全拉丁或全西里尔。返回 (ok, 原因)。
+func validateFishName(name string) (bool, string) {
+	if name == "" {
+		return false, "空名字"
+	}
+	s := strings.TrimSpace(name)
+	if s == "" {
+		return false, "空名字"
+	}
+	if utf8.RuneCountInString(s) > maxFishNameLen {
+		return false, fmt.Sprintf("名字过长（>%d）", maxFishNameLen)
+	}
+	core := fishNameStripRe.ReplaceAllString(s, "")
+	if core == "" {
+		return false, "名字里没有字母"
+	}
+	hasLatin := fishNameLatinRe.MatchString(core)
+	hasCyr := fishNameCyrillic.MatchString(core)
+	if hasLatin && hasCyr {
+		return false, "拉丁字母与西里尔字母不能混用"
+	}
+	if !hasLatin && !hasCyr {
+		return false, "只能使用拉丁或西里尔字母（可带数字/空格/.-_）"
+	}
+	rest := fishNameLatinRe.ReplaceAllString(fishNameCyrillic.ReplaceAllString(core, ""), "")
+	if rest != "" {
+		return false, "含有不允许的字符"
+	}
+	return true, ""
+}
+
+// canNameFish 判断鱼是否可以命名：必须是蓝冠且尚未命名。
+func canNameFish(ctx context.Context, db *store.DB, grade int64, fishID string) (bool, string) {
+	if grade != superTrophyGrade {
+		return false, fmt.Sprintf("只有蓝冠（超级奖杯）鱼可以命名（当前 grade=%d）", grade)
+	}
+	if fishID != "" && db.NamedFishIsNamed(ctx, fishID) {
+		return false, "这条鱼已经被命名过，不能改名"
+	}
+	return true, ""
+}
+
+// releaseFishName 从 14/6 请求树取鱼名（args = [guid, guid, str]，取最后一个
+// 非空 str；fishing._req_name）。
+func releaseFishName(tree *proto.Value) string {
+	names := treeStrsDeep(tree)
+	for i := len(names) - 1; i >= 0; i-- {
+		if names[i] != "" {
+			return names[i]
+		}
+	}
+	return ""
+}
+
+// insertNamedFish 蓝冠鱼命名落库（named_fish.name_fish）：校验名字 → 落
+// named_fish 行（已命名冲突时 ON CONFLICT DO NOTHING = 保留原名）。
+func (s *Server) insertNamedFish(ctx context.Context, uid int64, f *RolledFish, fishID, name, place string) (bool, string) {
+	if fishID == "" {
+		return false, "缺少鱼 id"
+	}
+	if ok, why := validateFishName(name); !ok {
+		return false, why
+	}
+	clean := strings.TrimSpace(name)
+	owner := ""
+	if p, err := s.DB.EnsureProfile(ctx, uid); err == nil {
+		owner = p.Name
+	}
+	err := s.DB.NamedFishInsert(ctx, &store.NamedFish{
+		FishID:  fishID,
+		Species: f.Species,
+		Name:    clean,
+		Owner:   owner,
+		Place:   place,
+		WeightG: f.WeightG,
+		LengthM: f.LengthM,
+		Grade:   f.Grade,
+		TS:      float64(time.Now().Unix()),
+	})
+	if err != nil {
+		return false, fmt.Sprintf("存储失败：%v", err)
+	}
+	return true, ""
+}

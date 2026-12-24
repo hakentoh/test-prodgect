@@ -1,0 +1,87 @@
+# rf4server 配置模板。
+# 复制为 config.yaml，并替换所有密钥占位值。
+# config.yaml 已被 .gitignore 排除。
+
+env: dev             # 运行环境标识：dev | prod
+log:
+  level: info        # 日志级别：debug | info | warn | error
+  format: text       # 日志格式：text | json
+
+launcher:
+  game_path: ""      # rf4_x64.exe 的绝对路径；也可在控制中心页面保存。
+  game_region: "CN" # 启动游戏时传给 -region 的值。
+  hosts_switch: false # true 时：服务启动后自动把 api.rf4game.ru/com 指向 127.0.0.1，launcher 退出时自动还原；需以管理员身份运行 launcher。
+
+sqlite:
+  path: "data/rf4server.db"                  # 所有服务进程共享的主数据库。
+  static_path: "server_data/static.sqlite3" # 运行时以只读方式附加的静态目录。
+
+gateway:
+  login_addr: ":443"                  # HTTPS 登录监听地址；兼容联机工具改用其他端口时可改为 ":26" 等自定义端口。
+  login_compat_addr: "127.0.0.1:7515" # 可选：旧版 CN 客户端明文 HTTP 登录兼容口；留空则关闭。
+  realtime_addr: ":9341"              # 游戏客户端 realtime 监听地址。
+  cert_file: "certs/server.crt"       # HTTPS 证书；缺失时自动生成。
+  key_file: "certs/server.key"        # HTTPS 私钥；缺失时自动生成。
+  advertise_host: "127.0.0.1"         # 登录应答中返回给客户端的 realtime 主机；局域网/Radmin(26.x)/Tailscale(100.64.x) 可填 "auto" 或对应虚拟网卡 IP。
+  pin_advertise_host: false           # true 时登录应答固定使用 advertise_host（含回环地址），供容器端口映射等外部地址与监听地址不一致的部署使用；原生部署保持 false 自动选址。
+  advertise_port: 9341                # 登录应答中返回给客户端的 realtime 端口。
+  region: "CN"                        # 客户端区域值。
+  language: ""                        # 可选：zh/en/ru/pt。空则按 region 推断服务端聊天语言。
+  server_name: "RF4_566"              # 登录应答中返回的服务器名称。
+  login_domain: "api.rf4game.ru"      # 主登录域名及证书主题。
+  max_conns: 512                      # realtime 最大并发连接数；须在 1..100000 之间，超出范围会拒绝启动。
+  ack_client_frames: true             # 处理客户端帧前先发送协议 ACK。
+  transport_keepalive_sec: 5.0        # 空传输帧保活间隔（秒）。
+  obs_addr: ":9501"                   # 健康检查、指标和性能分析监听地址。
+  tunnel:
+    addr: "127.0.0.1:9401"                          # gameserver 内部隧道地址。
+    psk: "replace-with-shared-random-secret"        # 必须与 game.tunnel.psk 一致。
+
+  # 运行参数默认值，钓鱼限制可通过管理后台覆盖。
+  token_ttl_days: 365                 # 登录 token 有效期（天）。
+  userid_start: 1000001               # 登录服务分配的第一个 user ID。
+  userid_map_file: ""                 # 局域网 IP→userid 映射表路径；留空则用工作目录下的 gateway_ip_uids.json。
+  bite_probability: 1.0               # 每次抛竿出鱼的概率；1.0 表示每次都有鱼。
+  bite_delay_scale: 1.0               # 标准咬钩延迟分布的倍率。
+  bite_delay_fixed: 0                 # 固定咬钩延迟（秒）；大于 0 时不再使用分布。
+
+  # ---- 一键加入 EXE ----
+  join_config_key_file: "certs/join-config.key" # 运行时配置的 Ed25519 签名私钥（PKCS#8 PEM）；缺失时自动生成。
+  login_account: "player"                       # 配置单账号模式下的登录名（兼容旧部署），也是玩家建号的保留名。
+  login_password: "player123"                   # 配置单账号密码（明文）；请在生产环境替换。
+  portal_addr: ""                               # 个人中心独立 HTTP 监听（可选），例如 ":8080"；留空则只走 HTTPS。
+  presence_upstream: ""                         # /presence 反代的上游地址；留空用 127.0.0.1:9502。
+
+  # ---- 玩家账号 ----
+  # 默认 false：玩家不能自助注册，账号只能由管理员在后台「玩家账号」页创建。
+  # 玩家账号只能登录游戏与个人中心，不能登录管理后台（后台走独立的 admin_user 表）。
+  player_register_enabled: false
+  keepalive_interval_sec: 5.0         # 世界时钟推送间隔（秒）；应小于 10 秒。
+
+game:
+  tunnel:
+    addr: "127.0.0.1:9401"                          # 内部隧道监听地址。
+    psk: "replace-with-shared-random-secret"        # 必须与 gateway.tunnel.psk 一致。
+  obs_addr: ":9502"                   # 健康检查、指标和性能分析监听地址。
+  default_userid: 1000001             # seed 创建的玩家档案 user ID。
+  keepalive_interval_sec: 5.0         # 世界时钟推送间隔（秒）。
+  # 天气序列：启动时按每张图加权生成晴/少云/多云/雨/暴雨/雷暴。
+  weather:
+    randomize: true                   # false=沿用地图模板的固定 kind 顺序。
+    cycle_days: 64                    # 每图序列天数，最小 8。
+
+admin:
+  http_addr: "127.0.0.1:8080"                 # 独立管理后台的监听地址；默认只绑本机，需要局域网访问时改成 ":8080"。launcher 不监听此端口。
+  jwt_secret: "replace-with-long-random-secret"  # 管理员会话 token 的签名密钥。
+  obs_addr: ":9503"                           # 仅 cmd/admin 独立调试使用。
+  username: "admin"                           # 管理员用户名。
+  password: "replace-with-strong-password"   # 管理员密码；每次启动 admin 时应用。
+
+# 支持的环境变量覆盖：
+# RF4_LOG_LEVEL、RF4_LOG_FORMAT、RF4_SQLITE_PATH、RF4_SQLITE_STATIC_PATH、
+# RF4_GATEWAY_LOGIN_ADDR、RF4_GATEWAY_LOGIN_COMPAT_ADDR、RF4_GATEWAY_REALTIME_ADDR、RF4_GATEWAY_ADVERTISE_HOST、
+# RF4_GATEWAY_CERT、RF4_GATEWAY_KEY、RF4_GATEWAY_REGION、RF4_TUNNEL_ADDR、RF4_TUNNEL_PSK、
+# RF4_GAME_TUNNEL_PSK、RF4_ADMIN_HTTP_ADDR、RF4_ADMIN_JWT_SECRET、RF4_ADMIN_PASSWORD、
+# RF4_GAME_CLIENT_PATH、RF4_GAME_CLIENT_REGION、
+# RF4_GATEWAY_KEEPALIVE_SEC、RF4_KEEPALIVE_INTERVAL_SEC、
+# RF4_BITE_PROBABILITY、RF4_GATEWAY_MAX_CONNS。

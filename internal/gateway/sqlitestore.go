@@ -1,0 +1,216 @@
+package gateway
+
+import (
+	"context"
+	"database/sql"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"log/slog"
+	"strings"
+	"time"
+
+	"rf4server/internal/store"
+)
+
+// SQLiteStore 会话凭据与重连接管的本地存储实现（共享 SQLite 文件，WAL 并发）。
+// 生产与本地单机同用；MemStore 仅供测试。
+type SQLiteStore struct {
+	DB  *store.DB
+	log *slog.Logger
+}
+
+// NewSQLiteStore 构建本地存储。
+func NewSQLiteStore(db *store.DB, log *slog.Logger) *SQLiteStore {
+	return &SQLiteStore{DB: db, log: log}
+}
+
+func (s *SQLiteStore) SaveToken(ctx context.Context, token string, info TokenInfo, ttl time.Duration) error {
+	b, err := json.Marshal(info)
+	if err != nil {
+		return err
+	}
+	var saved int
+	err = s.DB.SQL.QueryRowContext(ctx, `
+		INSERT INTO gw_token(token, info_json, expires)
+		SELECT ?,?,?
+		WHERE NOT EXISTS(SELECT 1 FROM profile p WHERE uid=? AND `+store.ActiveBanSQL+`)
+		ON CONFLICT (token) DO UPDATE SET info_json=excluded.info_json, expires=excluded.expires
+		RETURNING 1`,
+		token, string(b), time.Now().Add(ttl).Unix(), info.Userid).Scan(&saved)
+	return err
+}
+
+func (s *SQLiteStore) LookupToken(ctx context.Context, token string) (TokenInfo, bool, error) {
+	var infoJSON string
+	var expiresF float64 // gw_token.expires 列是 REAL，SQLite 读回 float64
+	err := s.DB.SQL.QueryRowContext(ctx,
+		`SELECT info_json, expires FROM gw_token WHERE token=?`, token).Scan(&infoJSON, &expiresF)
+	if err != nil {
+		if errors.Is(err, sql.ErrNoRows) {
+			// 客户端可能回传 logintoken（登录 XML 里的 token 前 64 字符）——
+			// 前缀映射回完整 token 再取
+			return s.lookupByPrefix(ctx, token)
+		}
+		return TokenInfo{}, false, err
+	}
+	return s.verifyActiveToken(ctx, infoJSON, expiresF)
+}
+
+// lookupByPrefix 前缀匹配（token 以 logintoken 开头）。
+//
+// 入口先拒绝客户端输入里的 LIKE 通配符；查询层再用 substr 做字面前缀比较。
+// 两层独立防线各自都有测试：LIKE 会把 % 和 _ 当成通配符，于是 %|%|1000001|%
+// 这类伪造串能命中任意已签发记录、冒用他人 uid。
+func (s *SQLiteStore) lookupByPrefix(ctx context.Context, prefix string) (TokenInfo, bool, error) {
+	if len(prefix) < 8 || hasTokenWildcard(prefix) {
+		return TokenInfo{}, false, nil
+	}
+	return s.lookupByLiteralPrefix(ctx, prefix)
+}
+
+// lookupByLiteralPrefix 执行前缀查询本身，调用方负责先做入口校验。
+// 单独拆出查询层是为了让测试能在入口 guard 开启时直接锁定 SQL 语义：
+// 若这里退回 LIKE ?||'%'，含 % 或 _ 的伪造前缀会重新命中任意已签发记录。
+func (s *SQLiteStore) lookupByLiteralPrefix(ctx context.Context, prefix string) (TokenInfo, bool, error) {
+	var infoJSON string
+	var expiresF float64
+	err := s.DB.SQL.QueryRowContext(ctx,
+		`SELECT info_json, expires FROM gw_token WHERE substr(token,1,?)=? AND length(token)>? ORDER BY expires DESC LIMIT 1`,
+		len(prefix), prefix, len(prefix)).Scan(&infoJSON, &expiresF)
+	if err != nil {
+		if errors.Is(err, sql.ErrNoRows) {
+			return TokenInfo{}, false, nil // 无前缀命中
+		}
+		// 读库真出错必须报出去：realtime 靠 err 区分「查询异常」与「未登记」。
+		return TokenInfo{}, false, err
+	}
+	return s.verifyActiveToken(ctx, infoJSON, expiresF)
+}
+
+func (s *SQLiteStore) verifyActiveToken(ctx context.Context, infoJSON string, expires float64) (TokenInfo, bool, error) {
+	info, ok, err := decodeTokenInfo(infoJSON, expires)
+	if err != nil || !ok {
+		return info, ok, err
+	}
+	banned, err := s.DB.IsBanned(ctx, info.Userid)
+	if err != nil && !errors.Is(err, sql.ErrNoRows) {
+		return TokenInfo{}, false, err
+	}
+	if banned {
+		return TokenInfo{}, false, nil
+	}
+	return info, true, nil
+}
+
+// hasTokenWildcard 报告凭据里是否含 LIKE 通配符 % _ 或转义符 \。
+//
+// 真实凭据的字符集只有 hex 的 0-9a-f、base64 的 A-Za-z0-9+/ 与分隔符 '|'，
+// 不含这三个字符，因此拒绝它们不会挡住任何合法客户端。
+func hasTokenWildcard(token string) bool {
+	return strings.ContainsAny(token, "%_\\")
+}
+
+func decodeTokenInfo(infoJSON string, expires float64) (TokenInfo, bool, error) {
+	if float64(time.Now().Unix()) > expires {
+		return TokenInfo{}, false, nil
+	}
+	var info TokenInfo
+	if err := json.Unmarshal([]byte(infoJSON), &info); err != nil {
+		return TokenInfo{}, false, err
+	}
+	return info, true, nil
+}
+
+func (s *SQLiteStore) SaveHandoff(ctx context.Context, token string, h Handoff, ttl time.Duration) error {
+	h.SavedAt = time.Now().Unix()
+	b, err := json.Marshal(h)
+	if err != nil {
+		return err
+	}
+	var saved int
+	err = s.DB.SQL.QueryRowContext(ctx, `
+		INSERT INTO gw_handoff(token, state_json, saved_at)
+		SELECT ?,?,?
+		WHERE NOT EXISTS(SELECT 1 FROM profile p WHERE uid=? AND `+store.ActiveBanSQL+`)
+		ON CONFLICT (token) DO UPDATE SET state_json=excluded.state_json, saved_at=excluded.saved_at
+		RETURNING 1`,
+		token, string(b), h.SavedAt, h.Userid).Scan(&saved)
+	return err
+}
+
+func (s *SQLiteStore) LoadHandoff(ctx context.Context, token string) (*Handoff, error) {
+	var stateJSON string
+	err := s.DB.SQL.QueryRowContext(ctx,
+		`SELECT state_json FROM gw_handoff WHERE token=?`, token).Scan(&stateJSON)
+	if errors.Is(err, sql.ErrNoRows) {
+		// 「没有可承接状态」是正常分支，用 nil, nil 表达。
+		return nil, nil
+	}
+	if err != nil {
+		// 读库真出错（库已关闭、锁冲突）必须报出去：把它当成「没有 handoff」
+		// 会让重连静默退回新密码流，日志里只留下满屏「信封解析失败」。
+		return nil, err
+	}
+	var h Handoff
+	if err := json.Unmarshal([]byte(stateJSON), &h); err != nil {
+		return nil, err
+	}
+	return &h, nil
+}
+
+func (s *SQLiteStore) DeleteHandoff(ctx context.Context, token string) error {
+	_, err := s.DB.SQL.ExecContext(ctx, `DELETE FROM gw_handoff WHERE token=?`, token)
+	return err
+}
+
+// DeleteToken 撤销单个 token；不存在也视为成功（幂等）。
+func (s *SQLiteStore) DeleteToken(ctx context.Context, token string) error {
+	_, err := s.DB.SQL.ExecContext(ctx, `DELETE FROM gw_token WHERE token=?`, token)
+	return err
+}
+
+// LookupAccount 按用户名查玩家账号（gw_account，COLLATE NOCASE）。
+// 查库真出错必须报出去，由调用方决定是否回落配置账号。
+func (s *SQLiteStore) LookupAccount(ctx context.Context, username string) (store.Account, bool, error) {
+	account, found, err := s.DB.LookupAccountByUsername(ctx, username)
+	if err != nil || !found || account == nil {
+		if err != nil {
+			return store.Account{}, false, err
+		}
+		return store.Account{}, false, nil
+	}
+	return *account, true, nil
+}
+
+// useridSeqKey 共享 userid 计数器在 kv 表中的键。
+const useridSeqKey = "userid_seq"
+
+// NextUserid 仅递增旧序号，不预留身份。登录发号统一走玩家库 UseridForIP。
+//
+// 取当前值与写回新值必须是同一条语句：先读后写会让并发调用读到同一个旧值，
+// 两名玩家拿到同一个 userid，进而共用一份档案与背包。这里用 UPSERT 自增，
+// 写事务由 SQLite 串行化，分配结果直接取自 RETURNING。
+func (s *SQLiteStore) NextUserid(ctx context.Context) (int64, error) {
+	var next int64
+	err := s.DB.SQL.QueryRowContext(ctx, `
+		INSERT INTO kv(k, v) VALUES(?, '1')
+		ON CONFLICT (k) DO UPDATE SET v = CAST(CAST(v AS INTEGER) + 1 AS TEXT)
+		WHERE v GLOB '[0-9]*' AND v NOT GLOB '*[^0-9]*'
+		RETURNING CAST(v AS INTEGER)`, useridSeqKey).Scan(&next)
+	if errors.Is(err, sql.ErrNoRows) {
+		// 既有值不是十进制整数时不执行自增：CAST 会把异常值当成 0，写回即把
+		// 计数器重置回 1，新账号会与既有玩家撞号。这种情况报错并保留原值。
+		if v, ok, gerr := s.DB.KVGet(ctx, useridSeqKey); gerr == nil && ok {
+			return 0, fmt.Errorf("userid 计数器 %q 不是十进制整数，拒绝重置", v)
+		}
+	}
+	if err != nil {
+		// 读库真出错必须报出去：当成「没有计数器」会静默把序号打回 1。
+		return 0, fmt.Errorf("分配 userid 序号: %w", err)
+	}
+	if next <= 0 {
+		return 0, fmt.Errorf("分配 userid 序号: 得到非法值 %d", next)
+	}
+	return next, nil
+}

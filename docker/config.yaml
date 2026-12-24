@@ -1,0 +1,15 @@
+# 配置从 Go 默认值继承，以下是容器网络所需的覆盖。
+gateway:
+  pin_advertise_host: true  # 客户端通过宿主机的发布端口连接。
+  userid_map_file: "data/gateway_ip_uids.json"
+  login_addr: ":8443"
+  login_compat_addr: ":7515"
+  tunnel:
+    addr: "gameserver:9401"
+
+game:
+  tunnel:
+    addr: ":9401"
+
+admin:
+  http_addr: ":8080"   # 容器内监听所有网卡，宿主机通过端口映射访问。

@@ -1,0 +1,151 @@
+name: Release
+
+# 正式发版有两条入口，两条都构建、都回写 version.json 的 stable 通道：
+#   1. 命令行推 tag：git push upstream v0.1.9  → push 事件
+#   2. 网页 Draft a new release 后点 Publish  → release 事件
+#      网页创建 tag 不会发 push 事件，所以历史上只配 push 时，网页发布从未触发过构建。
+# 网页路径下 release 已存在，上传附件并合并下载指南，保留人工正文。
+on:
+  push:
+    tags: ['v*']
+  release:
+    # published：网页新建 release 并点发布（含草稿转为发布）
+    # released：把预发布改为正式发布
+    types: [published, released]
+
+permissions:
+  contents: write
+
+concurrency:
+  group: release-${{ github.event.release.tag_name || github.ref_name }}
+  cancel-in-progress: false
+
+jobs:
+  release:
+    name: Build & Publish Release
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    # push 路径全跑；网页路径只处理正式版 v*：
+    #   - 排除预发布（preview 也是 release，但 prerelease=true）
+    #   - 排除非 v* tag（build-release.sh 会拒绝其它格式）
+    #   - 排除 github-actions[bot] 自己创建的 release，避免将来换成 PAT 后自激循环
+    if: |
+      github.event_name == 'push' ||
+      (github.event_name == 'release' &&
+       github.event.release.prerelease == false &&
+       startsWith(github.event.release.tag_name, 'v') &&
+       github.event.release.author.login != 'github-actions[bot]')
+    env:
+      GOOS: windows
+      GOARCH: amd64
+      CGO_ENABLED: "0"
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Validate client version in manual release notes
+        if: github.event_name == 'release'
+        run: python3 tools/check_release_notes.py "$GITHUB_EVENT_PATH"
+
+      - name: Set up Go
+        uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+          cache: true
+
+      - name: Vet
+        run: go vet ./...
+
+      - name: Build independent server core
+        id: package
+        env:
+          RF4SS_CORE_ONLY: "1"
+          WITH_OFFLINE_TOOLS: "0"
+          TAG: ${{ github.event.release.tag_name || github.ref_name }}
+        run: bash .github/scripts/build-release.sh "$TAG" "$GITHUB_SHA"
+
+      - name: Retain keyless Core before resolving integrations
+        uses: actions/upload-artifact@v4
+        with:
+          name: rf4ss-core
+          path: ${{ steps.package.outputs.core_path }}
+          compression-level: 0
+          retention-days: 7
+          if-no-files-found: error
+
+      # Hub and OFCM downloads are independent. Resolve them in parallel so
+      # the slower network fetch does not make the other wait.
+      - name: Resolve latest Hub and OFCM stable resources
+        id: dependencies
+        env:
+          RF4HUB_COMPATIBILITY_TOKEN: ${{ secrets.RF4HUB_COMPATIBILITY_TOKEN }}
+          OFCM_COMPATIBILITY_TOKEN: ${{ secrets.OFCM_COMPATIBILITY_TOKEN }}
+        run: bash .github/scripts/fetch-distribution-dependencies.sh stable
+
+      - name: Build Hub and Hub Mod distributions
+        id: bundles
+        env:
+          RF4HUB_PACKAGE: ${{ steps.dependencies.outputs.package_path }}
+          CORE_PACKAGE: ${{ steps.package.outputs.core_path }}
+          OFCM_RELEASE_DIR: ${{ steps.dependencies.outputs.release_dir }}
+          BUNDLE_OUTPUT: ${{ steps.package.outputs.stage }}/../bundles
+          RF4SS_VERSION: ${{ steps.package.outputs.version }}
+          RF4SS_CHANNEL: stable
+        run: bash .github/scripts/package-release-bundles.sh "$RF4HUB_PACKAGE" "$CORE_PACKAGE" "$OFCM_RELEASE_DIR" "$BUNDLE_OUTPUT" "$RF4SS_VERSION" "$RF4SS_CHANNEL"
+
+      # 入口 1：命令行推 tag —— release 还不存在，由工作流创建。
+      - name: Publish release (tag push)
+        if: github.event_name == 'push'
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: ${{ github.ref_name }}
+          name: RF4 Server Simulator ${{ github.ref_name }}
+          body_path: ${{ steps.package.outputs.release_notes }}
+          files: |
+            ${{ steps.package.outputs.core_path }}.sha256
+            ${{ steps.package.outputs.core_path }}
+            ${{ steps.package.outputs.stage }}/rf4ss-compatibility.json
+            ${{ steps.bundles.outputs.hub_path }}
+            ${{ steps.bundles.outputs.hub_mod_path }}
+            ${{ steps.bundles.outputs.hub_path }}.sha256
+            ${{ steps.bundles.outputs.hub_mod_path }}.sha256
+          prerelease: false
+
+      # 入口 2：网页发布 —— release 已由人创建，补充附件与下载指南。
+      - name: Upload assets to existing release (published from web)
+        if: github.event_name == 'release'
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          TAG: ${{ github.event.release.tag_name }}
+        run: |
+          gh release upload "$TAG" "${{ steps.package.outputs.core_path }}" "${{ steps.package.outputs.core_path }}.sha256" \
+            "${{ steps.package.outputs.stage }}/rf4ss-compatibility.json" \
+            "${{ steps.bundles.outputs.hub_path }}" "${{ steps.bundles.outputs.hub_path }}.sha256" \
+            "${{ steps.bundles.outputs.hub_mod_path }}" "${{ steps.bundles.outputs.hub_mod_path }}.sha256" --clobber
+          gh release view "$TAG" --json body --jq .body > "$RUNNER_TEMP/original.md"
+          python3 tools/distribution_notes.py --web "$RUNNER_TEMP/original.md" "${{ steps.package.outputs.release_notes }}" > "$RUNNER_TEMP/notes.md"
+          gh release edit "$TAG" --notes-file "$RUNNER_TEMP/notes.md"
+
+      # 回写 version.json（stable 通道）供客户端更新检测；[skip ci] 防回环。
+      - name: Write back version.json (stable)
+        env:
+          VERSION_WRITEBACK_DEPLOY_KEY: ${{ secrets.VERSION_WRITEBACK_DEPLOY_KEY }}
+          VERSION_WRITEBACK_REMOTE: git@ssh.github.com:${{ github.repository }}.git
+        run: |
+          key_file="$RUNNER_TEMP/rf4-version-writeback"
+          printf '%s\n' "$VERSION_WRITEBACK_DEPLOY_KEY" > "$key_file"
+          chmod 600 "$key_file"
+          ssh-keyscan -H -p 443 ssh.github.com > "$RUNNER_TEMP/rf4-known-hosts"
+          export GIT_SSH_COMMAND="ssh -p 443 -i $key_file -o IdentitiesOnly=yes -o UserKnownHostsFile=$RUNNER_TEMP/rf4-known-hosts -o StrictHostKeyChecking=yes"
+          bash .github/scripts/update-version-json.sh stable "${{ steps.package.outputs.version }}" "${{ steps.package.outputs.build_ts }}" "${{ steps.bundles.outputs.hub_asset_name }}"
+
+      # jsDelivr 对 @main 引用有最长约 12h 缓存；best-effort 清缓存，失败不阻塞。
+      - name: Purge jsDelivr cache
+        continue-on-error: true
+        run: |
+          curl -sf -X POST https://purge.jsdelivr.net/ \
+            -H 'Content-Type: application/json' \
+            -d '{"path":["/gh/${{ github.repository }}@main/version.json"]}' \
+            || echo "purge 失败（缓存最多 12h 后自动过期）"

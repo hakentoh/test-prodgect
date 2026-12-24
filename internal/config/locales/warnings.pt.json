@@ -1,0 +1,6 @@
+{
+  "admin.password_empty": "A senha do painel admin está vazia: defina admin.password no config.yaml ou a variável de ambiente RF4_ADMIN_PASSWORD",
+  "admin.credentials_fallback": "O usuário do painel %s veio do padrão e usa a senha padrão %s: defina admin.username e admin.password no config.yaml antes de liberar o acesso na rede local",
+  "admin.password_default": "O painel admin ainda usa a senha padrão %s: altere admin.password no config.yaml ou a variável RF4_ADMIN_PASSWORD antes de liberar o acesso na rede local",
+  "admin.jwt_default": "A chave de assinatura JWT do painel ainda é a padrão: altere admin.jwt_secret no config.yaml ou a variável RF4_ADMIN_JWT_SECRET; quem conhecer o padrão pode emitir tokens de administrador"
+}

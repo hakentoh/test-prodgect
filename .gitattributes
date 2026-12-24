@@ -1,0 +1,6 @@
+internal/fishmaps/assets/sonar_grids_4_0_24799.json text eol=lf
+internal/fishmaps/assets/sonar_grids_ladoga_4_0_25034.json text eol=lf
+internal/store/assets/shop_kind_defs.json text eol=lf
+*.sh text eol=lf
+*.py text eol=lf
+server_data/compat_parts.json text eol=lf

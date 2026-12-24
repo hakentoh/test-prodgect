@@ -1,0 +1,61 @@
+# 本地配置和证书
+config.yaml
+config.*.yaml
+!config.example.yaml
+*.crt
+*.key
+certs/
+
+# 构建产物
+/bin/
+/dist/
+*.exe
+/website/node_modules/
+/website/.vitepress/cache/
+/website/.vitepress/dist/
+
+# 本地数据库、日志和测试产物
+/data/
+data_*.sqlite3
+data_*.sqlite3-shm
+data_*.sqlite3-wal
+*.log
+logs/
+testdata/fixtures/
+
+# 可选协议语料
+internal/wiregen/testdata/corpus.jsonl.gz
+
+# 编辑器和操作系统文件
+.idea/
+.vscode/
+.DS_Store
+Thumbs.db
+.trae*
+
+# 本地开发启停脚本（仅自用，不入库）
+*.cmd
+# 仓库自带的正式入口脚本：必须入库，否则新克隆拿不到「一键启动/打包」入口。
+!一键启动服务端.cmd
+!一键打包服务端.cmd
+
+# 逆向资料（客户端文件/反编译产物/抓包），只留在本地，永不入库
+/ref/
+il2csharp_full
+
+tools/*
+!tools/*.ps1
+!tools/*.py
+!tools/genwire/
+!tools/doccheck/
+
+# 版本更新检测的本地状态
+/update_state.json
+
+# 运行时 IP → UID 映射（每次启动重建，含局域网动态地址）
+gateway_ip_uids.json
+internal/gateway/gateway_ip_uids.json
+
+# 镜像内的预置 Docker 配置
+!/docker/config.yaml
+/docker/.env

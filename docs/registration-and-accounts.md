@@ -1,0 +1,588 @@
+# 注册与玩家账号 —— 实现说明
+
+> 本文只写**代码里已经存在的事实**。每条结论都标了文件与行号，改动前请先读对应源码；
+> 与本文冲突时以代码为准，并回来修本文。
+>
+> 覆盖范围：玩家账号存储（`internal/store/repos_account.go`）、网关账号认证与
+> 注册入口（`internal/gateway/login.go`、`internal/portal/portal.go`）、
+> 后台账号管理 API（`internal/admin/accounts.go`）与后台页面
+> （`internal/admin/web/app/pages/accounts.js`）。
+
+---
+
+## 0. 一句话说清它是什么
+
+账号是**管理员发放制**，不是自助注册：
+
+```
+管理员 → 后台「玩家账号」页 → POST /api/accounts {username, password, note}
+           │
+           ├─ 用户名校验（3-20 位字母/数字/下划线）
+           ├─ 密码校验（6-64 位）
+           ├─ 单事务：分配 UID → 写 gw_account → 写回计数器
+           ├─ 同一事务创建新档案（未填昵称时使用用户名）
+           └─ 写 gw_account_log + audit_log 审计
+
+玩家 → 拿管理员给的账号密码，直接登录游戏（HTTPS 登录口或一键加入 EXE）
+```
+
+与旧版（邀请码注册）相比，本次**去掉了邀请码**，也**关闭了玩家自助注册**：
+`/api/register` 与 `/register` 默认直接返回 403。
+
+**账号之间是隔离的**：玩家账号只能登录游戏与个人中心，**不能登录管理后台**
+（后台走独立的 `admin_user` 表，见 §7）。
+
+---
+
+## 1. 代码位置总览
+
+| 职责 | 文件 |
+| --- | --- |
+| 账号表结构与建号/改密/停用/删除 | [internal/store/repos_account.go](../internal/store/repos_account.go) |
+| 账号归属登记（runtime 组） | [internal/store/repos_integrity.go](../internal/store/repos_integrity.go) |
+| 表结构迁移 | [00102_gateway_account.sql](../internal/store/migrations/00102_gateway_account.sql) |
+| 网关账号认证与注册入口拦截 | [internal/gateway/login.go](../internal/gateway/login.go) |
+| 个人中心登录身份解析与注册处理 | [internal/portal/portal.go](../internal/portal/portal.go) |
+| 后台账号管理 API | [internal/admin/accounts.go](../internal/admin/accounts.go) |
+| 后台路由注册 | [internal/admin/api.go](../internal/admin/api.go) |
+| 后台账号页面 | [internal/admin/web/app/pages/accounts.js](../internal/admin/web/app/pages/accounts.js) |
+| 后台导航登记 | [internal/admin/web/app/main.js](../internal/admin/web/app/main.js) |
+| 账号相关配置项 | [internal/config/config.go](../internal/config/config.go) |
+
+---
+
+## 2. 数据模型
+
+### 2.1 `gw_account` —— 玩家登录账号
+
+[00102_gateway_account.sql](../internal/store/migrations/00102_gateway_account.sql)：
+
+```sql
+CREATE TABLE IF NOT EXISTS gw_account(
+    userid        INTEGER PRIMARY KEY,
+    username      TEXT    NOT NULL COLLATE NOCASE UNIQUE,
+    password_sha1 TEXT    NOT NULL,
+    created_ts    REAL    NOT NULL DEFAULT 0,
+    status        TEXT    NOT NULL DEFAULT 'active',
+    note          TEXT    NOT NULL DEFAULT '',
+    created_by    TEXT    NOT NULL DEFAULT '',
+    updated_ts    REAL    NOT NULL DEFAULT 0
+);
+```
+
+| 列 | 说明 |
+| --- | --- |
+| `userid` | 主键，**同时是 `profile.uid`**。账号不是独立身份，只是登录身份到角色 UID 的映射 |
+| `username` | `COLLATE NOCASE UNIQUE` → 登录/建号**大小写不敏感**，`Angler` 与 `angler` 是同一个 |
+| `password_sha1` | `SHA1(明文密码)` 的小写十六进制。**不是加盐哈希**，见 §6.1 |
+| `status` | `active` / `disabled`。`disabled` 的账号无法登录游戏，即使密码正确 |
+| `note` / `created_by` | 后台备注与建号管理员，便于追溯 |
+| `updated_ts` | 最后一次改密/改状态的时间 |
+
+### 2.2 `gw_account_log` —— 建号与改密审计
+
+```sql
+CREATE TABLE IF NOT EXISTS gw_account_log(
+    id       INTEGER PRIMARY KEY AUTOINCREMENT,
+    userid   INTEGER NOT NULL DEFAULT 0,
+    username TEXT    NOT NULL DEFAULT '',
+    action   TEXT    NOT NULL,
+    actor    TEXT    NOT NULL DEFAULT '',
+    detail   TEXT    NOT NULL DEFAULT '',
+    ts       REAL    NOT NULL DEFAULT 0
+);
+CREATE INDEX IF NOT EXISTS idx_gw_account_log_user ON gw_account_log(userid, ts);
+```
+
+`action` ∈ `create | bind | update | password_reset | delete`，`actor` 是管理员用户名。
+
+> 这套账号日志与后台 `audit_log` 是**两套**：前者记「这个账号经历了什么」，
+> 后者记「哪个管理员做了什么」。删除账号后两套日志都保留。
+
+### 2.3 表归属
+
+[repos_integrity.go](../internal/store/repos_integrity.go) 将账号、审计和 IP 映射登记到 **runtime 组**。
+
+```go
+// 玩家登录账号与管理员建号审计：属于运营配置与登录身份，不进玩家存档，
+// 也不许 seed 覆盖（重跑 seed 清掉账号等于把玩家挡在门外）。
+"gw_account", "gw_account_log", "gw_ip_uid",
+```
+
+含义：
+- 不参与玩家存档的备份/导出；
+- `seed` **不许覆盖**这三张表；
+- 与 `gw_token` / `gw_handoff` 同组。
+
+> 新增表**必须**在这里登记，否则 `ValidateTableOwnership` 会让相关测试直接失败
+> （实测报「发现未登记归属的表」）。
+
+---
+
+## 3. 账号 UID 分配
+
+### 3.1 各种身份的发号起点
+
+| 身份来源 | UID 分配方式 |
+| --- | --- |
+| 本机 | 固定使用 `gateway.userid_start`，默认为 `1000001` |
+| 原 IP | 继续使用旧映射中的 UID，即使档案已删除 |
+| 新 IP | 从本机 UID 和已登记 IP 最大 UID 中取较大值，加一后查找空位 |
+| 新建账号 | 从 `userid_start + 1000` 和 `kv.account_uid_seq + 1` 中取较大值，再查找空位 |
+| 旧档设置账号密码 | 使用原角色 UID，不分配新 UID，不改变 IP 映射 |
+
+[共享发号逻辑](../internal/store/repos_ip_uid.go)在 SQLite 写事务中检查账号、档案、删除墓碑、本机固定 UID 和 `gw_ip_uid`。新 IP 先登记映射再获得登录凭据。后台即使在游戏服建档前创建账号，也会跳过该 UID。不同进程通过同一个玩家库的写锁串行分配。持久化失败时，网关拒绝本次设备登录。
+
+例如旧 IP 持有 `1001001`，后台新建账号获得 `1001002`，下一个新 IP 将取得 `1001003`。旧玩家删档重登时仍使用 `1001001`，由 `EnsureLoginProfile` 清除墓碑并重新建档。
+
+### 3.2 从旧版升级
+
+1. 停止旧服务，备份完整玩家库和旧 IP 映射文件。让网关和后台使用同一个玩家库、相同的 `gateway.userid_start` 和同一份 `gateway.userid_map_file`。默认文件为工作目录下的 `gateway_ip_uids.json`。如果两个进程的工作目录不同，请显式指定同一路径。
+2. 同步更新网关、后台和游戏服务。启动时自动执行 [00118](../internal/store/migrations/00118_profile_instance.sql) 和 [00119](../internal/store/migrations/00119_account_identity.sql)。后台和网关各自在受理请求前导入旧映射，先启动哪一个都可以。文件缺失时只使用库中已有的映射，首次升级前务必确认旧文件位置正确。
+3. 历史映射冲突、文件损坏或本机 UID 已分给其他身份时，导入事务回滚，相关进程停止启动并输出错误。请保留原文件，结合备份和账号日志核对归属后再启动。程序不会自动拆分已经共用的档案。
+4. 升级后刷新管理页面。SQLite 中的 `gw_ip_uid` 持久保存新增映射，旧 JSON 仅用于兼容导入。迁移机器时要带上完整玩家库，单独复制旧 JSON 会漏掉后来加入的玩家。
+
+---
+
+## 4. 后台创建账号（主入口）
+
+### 4.1 API
+
+| 方法 | 路径 | 认证 | 说明 |
+| --- | --- | --- | --- |
+| `GET` | `/api/accounts` | 必须登录 | 列表，每项附 `has_profile` |
+| `POST` | `/api/accounts` | 必须登录 | **创建账号**（本次功能主入口） |
+| `POST` | `/api/accounts/bind` | 必须登录 | 为已有档案设置账号密码 |
+| `POST` | `/api/accounts/update` | 必须登录 | 改密 / 停用启用 / 改备注 |
+| `POST` | `/api/accounts/delete` | 必须登录 | 删除账号及其对应的角色存档 |
+| `GET` | `/api/accounts/logs?userid=` | 必须登录 | 账号生命周期日志 |
+
+路由注册在 [admin/api.go](../internal/admin/api.go) 的 `NewServer`，全部包 `auth(...)`。
+
+**列表项形状**（`accountView`，[accounts.go](../internal/admin/accounts.go)）：
+
+```json
+{
+  "userid": 1001001, "username": "angler", "status": "active",
+  "note": "首位玩家", "created_by": "admin",
+  "created_ts": 1764..., "updated_ts": 1764...,
+  "has_profile": true,
+  "account_instance": "a53f...", "profile_instance": "27dc..."
+}
+```
+
+> **响应里绝不出现 `password_sha1`**（有测试断言响应体不含 `password` 字样）。
+
+### 4.2 为旧存档直接设置账号密码
+
+在 **玩家管理 → 档案** 选中原角色，在「登录账号」里点「设置账号密码」。核对昵称、等级和 UID 后填写用户名和密码并保存。下次使用该账号登录即可继续原进度。已有账号可用「改密」重设密码。
+
+- `GET /api/players/detail` 返回 `profile_instance`。管理页面在 `POST /api/accounts/bind` 中原样提交该值及 `userid`、`username`、`password`。管理员身份来自后台 JWT。
+- [迁移 00118](../internal/store/migrations/00118_profile_instance.sql) 为已有档案生成随机实例标识，保存在玩家库 `kv` 的 `profile-instance:<uid>`。重登、升级和改名保留标识。同一个 UID 删档重建后会获得新标识，即使创建时间相同。
+- `BindAccount` 将原角色的 `profile.uid` 写入 `gw_account.userid`，连同账号日志 `bind` 和管理审计 `player_account_bind` 一起提交。原档案、背包和发号计数器保持不变。
+- 档案不存在或已删除返回 404。已有账号、用户名被占用、档案正在删除、实例标识缺失或过期均返回 409。遇到档案变更提示，请刷新后重新核对角色。补绑成功后点「完成」关闭弹窗，当前页面未提交的昵称等编辑会保留。
+- **原来的 IP 登录方式仍然可用**。设置密码增加了一种进入该存档的方式。共享来源地址的部署仍需考虑原有的按 IP 识别行为。
+
+#### 更新或删除前确认目标
+
+账号列表、玩家详情中的关联账号，以及建号、补绑和更新回执都会返回 `account_instance` 和 `profile_instance`。账号实例标识随账号创建，单独删档后保留。删除账号再用同名重新补绑会生成新标识。
+
+- `POST /api/accounts/update` 和 `POST /api/accounts/delete` 必须携带页面读取的 `userid`、`account_instance` 和 `profile_instance`。账号暂无档案时，显式传入空字符串作为 `profile_instance`。
+- 改密、启停、改备注和删除都在写事务里核对两个实例。标识缺失或目标发生变化时返回 HTTP 409，请刷新页面并重新确认。
+- `POST /api/players/delete` 单独删档时提交 `uid` 和 `profile_instance`。档案重建后，旧弹窗的请求同样会被拒绝。
+
+#### 删除期间的补绑保护
+
+- 游戏服务在线时，后台在同一事务内删除账号、吊销网关凭据、记录审计并投递删档指令。离线时账号和档案一起删除。入队或离线清档失败会回滚本次操作。
+- 投递后，`delete_profile` 指令在 `admin_queue` 中保留至事务完成。后台等待超时返回 504，排队、执行和重试期间仍禁止补绑。游戏服务中断后，其他消费者可在领取满 30 秒后重新领取。旧的领取凭据随即失效。
+- 后台补绑和游戏服领取指令时都要求删档 UID 是正整数，并按同一格式解码完整指令。即使游戏服离线，后台也会在补绑事务中核销该 UID 下无法解码的删档记录并记日志。例如 `qty` 误写为字符串时，该指令不会阻止补绑。同一角色仍有有效删档指令时，补绑继续返回 409。
+- 游戏服务首次删档失败后重试一次。最终失败后，原档案保留，管理员可以重新设置账号密码。已受理的账号删除仍生效。升级时请同步更新后台和游戏服务，旧版消费者会提前移除队列记录。
+
+### 4.3 新建和补绑的校验
+
+两种操作共用 `accountInput` 校验。用户名须符合 `^[A-Za-z0-9_]{3,20}$`，密码长度为 6 至 64 字节。管理员名、`gateway.login_account` 和旧客户端使用的 `return2` 为保留名。格式错误返回 400，保留名或重名返回 409，比较时忽略大小写。
+
+「新增账号」仍通过 `CreateAccount` 在同一事务里分配 UID 并创建初始角色。昵称仅用于显示，填写已有角色的同名昵称也会开新档。
+
+---
+
+## 5. 注册入口：默认关闭
+
+### 5.1 路由与行为
+
+| 路径 | 挂载点 | 默认行为 |
+| --- | --- | --- |
+| `POST /api/register` | 网关 `buildHandler` | **403 `注册接口未开放，请联系管理员创建账号`** |
+| `POST /register` | 同上 | 同上 |
+| `POST /portal/api/register` | `portal.Server.mux` | 同上 |
+
+`isRegisterPath`（[login.go](../internal/gateway/login.go)）只认 `/api/register` 与 `/register`
+两条精确路径；命中时交给 `portal.HandleRegister`，后者：
+
+```go
+if !s.opts.AllowPublicRegister {
+    fail(w, 403, "注册接口未开放，请联系管理员创建账号")
+    return
+}
+```
+
+**关键不变量**：注册路径必须**明确拒绝**，不能落进登录流程
+（否则 `{}` 会被当成登录请求，客户端会拿到一个假的 `<logon>`）。
+
+### 5.2 开关
+
+`gateway.player_register_enabled`（默认 `false`）控制是否允许玩家自助注册：
+
+```yaml
+gateway:
+  player_register_enabled: false   # 默认：账号只能由管理员创建
+```
+
+设为 `true` 时走完整的自助注册实现（用户名/密码校验 + 建号 + 补建档案），
+但**不需要邀请码**——邀请码机制已整体移除。
+
+---
+
+## 6. 密码与登录衔接
+
+### 6.1 密码为什么是裸 SHA1
+
+[repos_account.go](../internal/store/repos_account.go)：
+
+```
+// PasswordSHA1 是 SHA1(明文密码) 的十六进制小写串：4.0.25034 客户端
+// 登录时只上报这个值，服务端拿不到明文，因此只能按同值比对。
+```
+
+两条路径的输入不同，**最终都归一到 SHA1**：
+
+| 入口 | 服务端收到 | 处理 |
+| --- | --- | --- |
+| 后台建号（`/api/accounts`） | **明文** | `sha1Hex(req.Password)` 后落库 |
+| 游戏登录（`/login.php`） | 客户端算好的 **SHA1** | 直接与库里的 `password_sha1` 常量时间比对 |
+| 个人中心登录（`/portal/api/session`） | **明文** | `sha1Hex(password)` 后比对 |
+
+> **这是产品约束，不是疏忽**：客户端只送 SHA1，服务端无法再加盐或换 bcrypt。
+> 改算法必须同时改客户端，否则老客户端全部登录失败。
+> 比对一律用 `subtle.ConstantTimeCompare`，不要用 `==`。
+
+### 6.2 三处登录入口如何用账号表
+
+| 入口 | 账号命中时 | 未命中时 |
+| --- | --- | --- |
+| `POST /login.php`（游戏） | 只认该账号的 `password_sha1`，绑定其固定 UID | 回退 `gateway.login_account/login_password` 单账号模式，UID 按来源 IP |
+| `POST /portal/api/session`（个人中心） | 同上 | 用户名密码都留空 → 按来源 IP 设备身份 |
+| `POST /api/join-login`（一键加入） | 同上 | 同上 |
+
+### 6.3 停用账号的判定
+
+`passwordCredentialsValid`（[login.go](../internal/gateway/login.go)）：
+
+```go
+if account, found := s.lookupAccount(ctx, login); found {
+    // 被停用的账号一律拒绝，即使密码正确。
+    if account.Status == store.AccountStatusDisabled {
+        return false
+    }
+    return subtle.ConstantTimeCompare(
+        []byte(strings.ToLower(password)), []byte(account.PasswordSHA1)) == 1
+}
+```
+
+**关键规则**：账号命中后，配置账号的密码**不能**顶替该账号登录
+（否则服主知道配置密码就能登进任何玩家账号）。
+
+### 6.4 兼容「不带凭据」的旧部署
+
+`handleLogin` 分三种情况：
+
+```go
+switch {
+case strings.Contains(r.URL.Path, "login_token.php"):
+    // 免密续登：只接受本网关签发过的 token
+case s.hasCredentials(r):
+    // 账号密码登录：命中 gw_account 绑定固定 UID；否则回退配置账号 → 按 IP
+default:
+    // 兼容旧部署：客户端不带凭据时沿用「按来源 IP 分配固定 UID」的设备身份模式
+}
+```
+
+> 这条 `default` 分支是**必须保留的兼容行为**：上游既有测试与旧客户端
+> （如 `/login.php` 直连）都不带凭据，删掉会让它们全部 401。
+
+### 6.5 凭据可以放在 query，也可以放在 POST body
+
+`handleLogin` 用 `r.ParseForm()` 一次性合并 URL query 与 form body，凭据读取统一走
+`loginParam(r, key)`：**query 优先、body 兜底**，同一 key 上「去掉首尾空白后非空」
+才算已指定。
+
+凭据可以只在 body 里，因此不能只读 `r.URL.Query()`：那样 body 里的
+`login`/`password` 会被忽略，`hasCredentials` 判为 false，登录落到 `default`
+分支按来源 IP 分配 UID —— 现象是「后台建好了账号，别人联机却登不到那个账号上」，
+而且不报错。要同时满足下面几条，缺一条就会重现该故障：
+
+- **不能只认 query**；
+- **不能把空串或纯空白 query 当作已指定**：有的封装会先拼 `?login=`，再把真实
+  凭据放进 body；把空值算作「query 优先」会让凭据被丢弃、退回按 IP 分号。
+- **不能扩到 token**：免密续登的 token 只从 URL query 读，属于既有客户端契约；
+  改它等于扩大鉴权接受面，需要单独评估。
+
+**不变量**：只要请求里出现过凭据字段（`login`/`password`，query 或 body 都算），
+却取不出**可用**凭据（两者 TrimSpace 后都要有值），就一定会落到 `default` 按来源
+地址分配 UID —— 这时必须记一条 warn，否则就是「登进去了，但不是我的号」且日志无痕。
+
+覆盖的形态：
+
+- `Content-Type` 不是 `application/x-www-form-urlencoded`（如 JSON）；
+- 字段名不是 `login`/`password`（如 `user`/`pass`）；
+- 字段名在、但值不全：只带 `login`、只带 `password`、两者皆空或只有空白；
+  这条对 **query 与 body 一视同仁**（`?login=234` 这种没有 body 的同样告警）；
+- body 超限、chunked 无法解析。
+
+完全不带任何凭据字段的老请求（纯设备身份、按来源地址分配）保持静默——那是既有的
+兼容路径，不是退化。
+
+解析错误的**来源分开报**：URL query 的转义错误（如 `%zz`）记
+「登录 URL query 解析失败」，body 侧错误（如 `request body too large`）记
+「登录请求的参数解析失败」。两类错误排查方向不同，日志里能直接区分；
+query 错误不论有没有 body 都会报，因为 `ParseForm` 会静默丢弃出错的那一对参数。
+
+token 不在上述判断内：免密续登只接受 URL query 的 token，body 里的 token 不参与。
+token 路径的 query 编码错误仍会记录「登录 URL query 解析失败」，只是不再误报
+登录凭据不完整。
+
+`login=return2` 是旧客户端显式请求「按来源地址分配 UID」的兼容路径，不算凭据不完整，
+不会产生上述告警。
+
+回归测试见 `internal/gateway/game_login_accounts_test.go`（body/query 两种传法、
+错密码拒绝、query 优先）与
+`internal/gateway/login_body_parse_test.go`（空白 query、chunked、字段名不符、
+空 query/纯空白 query 回退 body、凭据不完整（query 与 body 两路）、query 转义错误
+含带 body 与不带 body、body 超限的来源区分、token 不接受 body、token 路径
+不产生账号密码假告警、`return2` 兼容路径不误报、日志不包含 raw query 原文，
+以及完整凭据/无凭据字段均不误报）。
+
+---
+
+## 7. 后台权限边界：玩家账号禁止登录后台
+
+这是本次需求的核心约束，**由两套完全独立的账号表保证**，不是靠一个 `if` 判断。
+
+### 7.1 两套身份对照
+
+| | 玩家账号 | 后台管理员 |
+| --- | --- | --- |
+| 表 | `gw_account` | `admin_user` |
+| 密码存储 | `SHA1(明文)` 十六进制 | `bcrypt` 哈希 |
+| 登录入口 | `/login.php`、`/api/join-login`、`/portal/api/session` | `/api/login` |
+| 令牌 | `gw_token` 里的 session token | JWT（HS256，12 小时） |
+| 建号方式 | 管理员在后台「玩家账号」页创建 | `config.yaml` 的 `admin.username/password` 同步 |
+
+### 7.2 为什么玩家账号登不进后台
+
+后台登录 `handleLogin`（[admin/api.go](../internal/admin/api.go)）只调
+`db.AdminVerify`，而 `AdminVerify`（[repos3.go](../internal/store/repos3.go)）:
+
+```go
+row := d.SQL.QueryRowContext(ctx, `SELECT id, password_hash FROM admin_user WHERE username=?`, username)
+...
+if bcrypt.CompareHashAndPassword([]byte(hash), []byte(password)) != nil { return false, nil }
+```
+
+它**只查 `admin_user`**，且用 bcrypt 比对。玩家账号：
+
+1. 不在 `admin_user` 表里 → 查询直接无行 → `false`；
+2. 即使同名（例如玩家叫 `admin`，但建号时已被 §4.2 第 3 步拦掉），
+   密码存储格式也不同（SHA1 vs bcrypt），`CompareHashAndPassword` 必然失败。
+
+测试 `TestPlayerAccountCannotLoginAdmin`（[accounts_test.go](../internal/admin/accounts_test.go)）
+锁定这条边界：
+
+```go
+// 同名同密码登录后台必须失败。
+code, _ = call("POST", "/api/login", "", `{"username":"angler","password":"secret123"}`)
+if code != 401 { ... }
+// 玩家账号不在 admin_user 表里。
+```
+
+### 7.3 反向也成立
+
+`admin_user` 里的管理员**不是**游戏账号：它不在 `gw_account` 里，
+所以管理员名不能直接用来登录游戏（除非同时建了同名的玩家账号，但那会被 §4.2 第 3 步拦住）。
+
+---
+
+## 8. 个人中心
+
+### 8.1 两种身份
+
+`loginIdentity`（[portal.go](../internal/portal/portal.go)）：
+
+| 提交 | 身份 | 备注 |
+| --- | --- | --- |
+| 用户名+密码都留空 | **设备身份**（来源 IP → UID） | 单机旧行为；档案不存在时 404 提示「请先从当前设备进入游戏」 |
+| 用户名 == 配置单账号名 | 设备身份 + 配置密码校验 | 让服主用配置账号也能进个人中心看该设备存档 |
+| 其他用户名 | **账号身份**（`gw_account` 的固定 UID） | 档案不存在时 `EnsureProfile` 自动补建 |
+
+### 8.2 会话
+
+- `POST /portal/api/session` 成功返回 `{"token":"<32B 随机 hex>","userId":...}`；
+- 会话存在 `portal.Server.sessions` 内存 map 里，**1 小时过期**，上限 **1024 条**（超了 503）；
+- 校验时额外绑定来源 IP：`value.host != remoteHost(r)` → 401（换 IP 即失效）；
+- `Authorization: Bearer <token>`；`DELETE /portal/api/session` 登出。
+
+> 会话在内存里，**进程重启即全部失效**。这是有意的（单机/小规模部署，不引入额外表）。
+
+### 8.3 保留名
+
+`portal.Options` 的 `ReservedAccount` / `ReservedPassword` 就是
+`config.yaml` 的 `gateway.login_account` / `gateway.login_password`：
+
+- **建号时拒绝**用这个用户名（409）；
+- 个人中心登录时命中这个用户名 → 走「设备身份 + 配置密码」分支。
+
+---
+
+## 9. 前端
+
+### 9.1 后台「玩家账号」页
+
+页面：[admin/web/app/pages/accounts.js](../internal/admin/web/app/pages/accounts.js)
+
+- 状态徽章：
+  ```js
+  const STATUS_NAME = () => ({ active: '启用中', disabled: '已停用' });
+  const STATUS_KIND = { active: 'ok', disabled: 'bad' };
+  ```
+- 顶部工具条：`新增账号` 按钮 + 搜索框 + 计数；
+- 表格列：UID / 用户名（含备注）/ 状态 / 角色档案 / 创建时间 / 操作；
+- 每行操作：`改密` / `停用↔启用` / `删除`（删除有二次确认弹窗）；
+- 「新增玩家账号」与「重设密码」两个弹窗共用一套表单语言：标签行右侧放校验状态或快捷操作，
+  输入行用 `.acct-shell` 把「前置图标 + 输入框 + 尾部眼睛按钮」包成一条描边，
+  聚焦描金、报错描红都画在壳上；提交成功后弹窗原地切换成凭证回执卡片；
+- 未登录时渲染「这一页需要登录」占位，不显示数据；
+- 侧栏有两张说明卡：「怎么给玩家开号」与「权限边界」。
+
+导航登记：[main.js](../internal/admin/web/app/main.js) 的 `NAV` 与 `PAGES` 里加了 `accounts`。
+
+### 9.2 i18n
+
+页面的文案键分布在五种语言词表
+（`locales/{zh,en,ru,ja,fr}.json`）里，新增键用脚本合并：
+
+```powershell
+python tools/add_accounts_i18n.py        # 合并「玩家账号」页文案
+python tools/gen_admin_i18n.py           # 重新生成 locales.data.js（生成物，勿手改）
+python tools/check_admin_i18n_keys.py    # 校验页面用到的键在五种语言里都存在
+```
+
+> `locales.data.js` 是**生成物**，注释明确写了「不要手改」。改词表后必须重跑
+> `gen_admin_i18n.py`，否则浏览器里仍是旧文案。
+
+---
+
+## 10. 配置项
+
+| 配置 | 位置 | 作用 |
+| --- | --- | --- |
+| `gateway.userid_start` | `config.yaml` | 账号 UID 基数；账号实际从 `+1000` 起 |
+| `gateway.userid_map_file` | `config.yaml` | 导入历史 IP 与 UID 的映射，默认 `gateway_ip_uids.json` |
+| `gateway.login_account` | `config.yaml` | 配置单账号名，**建号保留名**，不可被占用 |
+| `gateway.login_password` | `config.yaml` | 配置单账号密码（明文，运行期算 SHA1 比对） |
+| `gateway.player_register_enabled` | `config.yaml` | 是否允许玩家自助注册；**默认 false** |
+| `gateway.portal_addr` | `config.yaml` | 个人中心独立 HTTP 监听（可选） |
+| `admin.username` / `admin.password` | `config.yaml` | 后台管理员凭据（与玩家账号完全无关） |
+
+---
+
+## 11. 已知边界
+
+- **没有找回密码**：玩家忘记密码需要管理员在后台「改密」。
+- **没有邮箱验证**：账号只靠用户名+密码。
+- **注册接口无限流**：因为默认关闭（403），秒过即走，不需要限流；
+  若要打开 `player_register_enabled`，建议先在网关前置限流。
+- **删除账号及档案会清空对应存档**。旧档设置账号后也适用。请勿用删除操作解除关联。
+- **邀请码相关代码已移除**：`invite_code` / `invite_code_use` / `invite_code_log`
+  三张表与后台邀请码页在本仓库**不存在**。若将来要恢复邀请制，
+  需要新增迁移与 `RegisterAccountWithInvite` 这类事务，并重新评估 §5 的语义。
+
+---
+
+## 12. 测试、门禁与验证
+
+### 12.1 现有测试
+
+| 文件 | 覆盖 |
+| --- | --- |
+| [internal/store/repos_account_test.go](../internal/store/repos_account_test.go) | UID 互不相同且从 `+1000` 起、重名返回 `ErrAccountExists`、大小写不敏感、停用往返、补绑保留原档、并发冲突、审计失败回滚 |
+| [internal/admin/accounts_test.go](../internal/admin/accounts_test.go) | 后台建号全流程、响应不含密码、补建档案、重名 409、非法参数 400、改密、停用、账号日志、**玩家账号无法登录后台**、旧档补绑、删除账号及档案 |
+| [internal/gateway/join_login_test.go](../internal/gateway/join_login_test.go) | 后台建的账号能过 `/api/join-login`、错误密码 401、停用账号 401、配置信封可验签 |
+| [internal/portal/portal_test.go](../internal/portal/portal_test.go) | 设备身份、会话绑 IP、购买幂等、资源可访问 |
+
+### 12.2 关键断言（改代码别破坏它们）
+
+```text
+空库首次新增账号          → userid == userid_start + 1000
+重名建号（大小写不敏感）  → 409，且不产生第二行
+不发密码字段              → 列表/创建响应体不含 password
+玩家账号登录后台          → 401（且 admin_user 表里没有该用户名）
+停用账号登录游戏/启动器   → 401
+旧档设置账号密码          → gw_account.userid == 原 profile.uid
+后台删除账号及档案        → 登录账号及对应存档被清空
+旧页面提交改密或删除      → HTTP 409，重建后的账号和档案不变
+两个网关和后台同时发号    → 同一 IP 始终同号，不同身份互不重叠
+新增表                    → 必须在 repos_integrity.go 登记，否则 store 测试失败
+```
+
+### 12.3 门禁
+
+```powershell
+go build ./...
+go vet ./...
+go test ./internal/store/ ./internal/admin/ ./internal/gateway/ ./internal/portal/ ./internal/config/
+go test ./internal/joinconfig/...
+go run ./tools/doccheck
+```
+
+### 12.4 本次实测结果（2026-12-06）
+
+| 命令 | 结果 |
+| --- | --- |
+| `go build ./...` | 通过（exit 0） |
+| `go test ./internal/store/` | 通过（含新增 6 个账号测试） |
+| `go test ./internal/admin/` | 通过（含新增 3 个建号/越权测试） |
+| `go test ./internal/gateway/` | 通过（含新增 4 个 join-login 测试） |
+| `go test ./internal/portal/ ./internal/config/` | 通过 |
+| `go test ./internal/joinconfig/` | 通过 |
+| `go run ./tools/doccheck` | 通过（issues=0） |
+
+---
+
+## 13. 扩展指引
+
+| 我要… | 改哪里 | 注意 |
+| --- | --- | --- |
+| 加「管理员重置玩家密码」的批量操作 | `admin/accounts.go` + 页面批量选择 | 每次改密都要写 `gw_account_log`，否则无法追溯 |
+| 加账号登录审计（谁在哪登录） | `gw_account_log` 已有 `actor`；再补 `ip` 列 + 迁移 | 迁移必须 `IF NOT EXISTS` / 可重复执行；两表属 runtime 组 |
+| 重新引入邀请制 | 新增 `invite_code` 迁移 + 条件 UPDATE 防并发超发 | 参考本仓库历史实现，但**要先改 §5 的 403 语义** |
+| 改密码算法 | **不行**：客户端只送 SHA1（§6.1） | 必须同时改客户端，否则老客户端全挂 |
+| 加多角色（一账号多 UID） | `gw_account` 加 `slot` 列 + 复合唯一键 | 会改变「账号=固定 UID」的核心不变量，需单独立项 |
+
+---
+
+## 14. 关键文件与行号索引
+
+| 主题 | 位置 |
+| --- | --- |
+| 账号表结构 | [00102_gateway_account.sql](../internal/store/migrations/00102_gateway_account.sql) |
+| 建号事务与 UID 分配 | [repos_account.go](../internal/store/repos_account.go) |
+| 账号归属登记 | [repos_integrity.go](../internal/store/repos_integrity.go) |
+| 账号认证（游戏登录） | [gateway/login.go](../internal/gateway/login.go) `passwordCredentialsValid` |
+| 注册入口拦截 | [gateway/login.go](../internal/gateway/login.go) `isRegisterPath` / `serveSpecial` |
+| 个人中心身份解析 | [portal/portal.go](../internal/portal/portal.go) `loginIdentity` |
+| 后台账号 API | [admin/accounts.go](../internal/admin/accounts.go) |
+| 后台路由注册 | [admin/api.go](../internal/admin/api.go) |
+| 后台账号页面 | [admin/web/app/pages/accounts.js](../internal/admin/web/app/pages/accounts.js) |
+| 后台导航 | [admin/web/app/main.js](../internal/admin/web/app/main.js) |
+| 玩家账号测试 | [admin/accounts_test.go](../internal/admin/accounts_test.go)、[store/repos_account_test.go](../internal/store/repos_account_test.go) |
+| 相关文档 | [管理控制台](admin-console.md) |

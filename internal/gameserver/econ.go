@@ -1,0 +1,514 @@
+package gameserver
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"math"
+	"strings"
+	"time"
+
+	"rf4server/internal/proto"
+	"rf4server/internal/store"
+	"rf4server/internal/wiregen"
+)
+
+// 经济结算、渔获价值和商店逻辑。
+
+// valueRates 按鱼种和档位保存经验与银币速率。
+type vgKey struct {
+	species string
+	grade   int64
+}
+
+var valueRates = map[vgKey][2]float64{
+	{"crucian", 1}: {0.1200, 0}, {"crucian", 2}: {0.1710, 0.0563},
+	{"c.roach", 1}: {0.1856, 0}, {"c.roach", 2}: {0.2990, 0.0990}, {"c.roach", 3}: {1.4996, 0.7495},
+	{"perch", 1}: {0.1570, 0}, {"perch", 2}: {0.3569, 0.1176},
+	{"s.bream", 1}: {0.3556, 0}, {"s.bream", 2}: {0.6247, 0.2065},
+	{"c.carp", 2}:    {0.1770, 0.0574},
+	{"a.sleeper", 1}: {0.7780, 0}, {"a.sleeper", 2}: {1.8710, 0.6190},
+}
+
+// silverRateFor 返回鱼种档位的银币速率：命中 valueRates 用表值，否则达标及以上 0.1，其余 0。
+func silverRateFor(species string, grade int64) float64 {
+	if rate, ok := valueRates[vgKey{species, grade}]; ok {
+		return rate[1]
+	}
+	if grade >= 2 {
+		return 0.1
+	}
+	return 0.0
+}
+
+// catchValue 计算渔获经验和展示用银价。
+// 经验走官服实测表 fishXPRateFor（XP = trunc(c×W)，2026-11 抓包标定，覆盖全部鱼种档位）；
+// 银价仍走 valueRates/缺省 0.1，只用于结算界面和 catch_log，不直接增加余额；银币在鱼市 20/2 卖鱼时入账。
+func catchValue(species string, grade, weightG int64) (xp, silver int64) {
+	silverRate := silverRateFor(species, grade)
+	xpRate := fishXPRateFor(species, grade)
+	w := weightG
+	if w < 1 {
+		w = 1
+	}
+	xp = int64(math.Max(1, math.Trunc(xpRate*float64(w))))
+	silver = int64(math.Max(0, math.Round(silverRate*float64(w)/silverRateSeedDivisor)))
+	return
+}
+
+// buildSingleSkill312 单大类 312（801.f6 用）。
+func (s *Server) buildSingleSkill312(ctx context.Context, uid, catID int64) *proto.Value {
+	effects, _ := s.effectiveFishingSkills(ctx, uid)
+	return s.skillCategory312(catID, effects)
+}
+
+// buildPending25 由 RolledFish 构造 25 条目（14/5 回包与 813.f9 共用）。
+func (s *Server) buildPending25(f *RolledFish, st *FishState, levelKey string) *proto.Value {
+	if f.LocLevel != "" {
+		levelKey = f.LocLevel
+	}
+	e := &store.KeepnetEntry{
+		EchoGUID: f.FishGUID,
+		Species:  f.Species,
+		NameZh:   f.Name,
+		WeightG:  f.WeightG,
+		LengthM:  f.LengthM,
+		Cat:      f.Grade,
+		KeepBait: catchBaitItem(f, st.Bait),
+		TS:       float64(time.Now().UnixNano()) / 1e9,
+	}
+	return buildKeepnet25(e, levelKey, s.rarityOf25(f.Species), s.fishModelVariantFor(f))
+}
+
+// fishingKeep 14/5 入护。
+func (s *Server) fishingKeep(ctx *Ctx) ([]byte, bool) {
+	if !s.requireDB(ctx) {
+		return nil, false
+	}
+	uid := ctx.Sess.Userid
+	guids := deepGUIDs(ctx.Tree)
+	want := ""
+	if len(guids) >= 2 {
+		want = guids[1]
+	} else if len(guids) == 1 {
+		want = guids[0]
+	}
+	cctx, cancel := ctx.Sess.newPushContext()
+	defer cancel()
+	st := s.fishingStateForRequest(ctx)
+	st.finishMu.Lock()
+	defer st.finishMu.Unlock()
+
+	st.mu.Lock()
+	pending := st.Pending
+	hooked := st.Hooked
+	if pending != nil {
+		if want != "" && !strings.EqualFold(want, pending.FishGUID) {
+			st.mu.Unlock()
+			ctx.ReplyFailure("System.ArgumentException", s.chatText(msgKeepFishMismatch))
+			return nil, true
+		}
+		echo := pending.FishGUID
+		kept := *pending
+		if kept.LocLevel == "" {
+			kept.LocLevel = s.currentLevel(uid)
+		}
+		keepLevel := kept.LocLevel
+		// 钓法快照取入护当刻该竿的钓组类型；与 14/4 结算的熟练度大类同源
+		// （fishingSkillCatForRig），保证统计页与技能页对同一条鱼口径一致。
+		tackleCat := tackleCatForRig(st.RigType)
+		capacity, err := s.keepnetCapacity(cctx, uid)
+		if err != nil {
+			st.mu.Unlock()
+			ctx.ReplyFailure("System.IO.IOException", s.chatText(msgKeepnetReadFailed))
+			return nil, true
+		}
+		// 落库
+		keptInNet, err := s.DB.KeepFishingCatchWithCapacity(cctx, &store.KeepnetEntry{
+			EchoGUID: echo, UID: uid, Species: kept.Species, NameZh: kept.Name,
+			WeightG: kept.WeightG, LengthM: kept.LengthM, Cat: kept.Grade,
+			KeepLoc: st.Loc, KeepSpot: int64(st.Spot), KeepBait: catchBaitItem(&kept, st.Bait),
+			KeepLevel: keepLevel, TS: float64(time.Now().UnixNano()) / 1e9,
+			TackleCat: tackleCat,
+		}, kept.XP, kept.Silver, capacity)
+		if err != nil {
+			st.mu.Unlock()
+			ctx.Log.Warn("入护保存失败", "err", err)
+			if errors.Is(err, store.ErrKeepnetFull) {
+				ctx.ReplyFailure("System.InvalidOperationException", s.chatText(msgKeepnetFull))
+			} else {
+				ctx.ReplyFailure("System.IO.IOException", s.chatText(msgKeepFishSaveFailed))
+			}
+			return nil, true
+		}
+		reeledIn := completedCatchPending(st)
+		st.Pending = nil
+		st.CastActive = false
+		st.Hooked = false
+		st.Resolved = true
+		st.persist.recoverCompleted, st.persist.recoverPending = false, false
+		st.cancelBiteTimerLocked()
+		st.cancelPendingTimerLocked()
+		if keptInNet {
+			st.Keepnet = append(st.Keepnet, &kept)
+		}
+		// 多钩：本杆其余的鱼已在 14/4 一并结算，这里跟着玩家对主鱼的这次
+		// 选择一起入护。它们不会再单独弹结算卡，所以护网增量走 4/22。
+		// 14/4 已清空 Extra，这里不需要再接管下一条（接管只发生在 14/12）。
+		batch := st.Batch
+		st.Batch = nil
+		rodGUID := st.GearGuid
+		keepLoc, keepSpot, keepBait := st.Loc, int64(st.Spot), st.Bait
+		st.mu.Unlock()
+		if hooked {
+			if err := s.finishCatchBait(ctx, pending, rodGUID, reeledIn); err != nil {
+				ctx.Log.Warn("入护鱼饵处理失败", "fish", pending.FishGUID, "err", err)
+			}
+		}
+		if extraKept := s.keepBatchCatches(cctx, uid, batch, keepLoc, keepSpot,
+			keepBait, capacity, keepLevel, tackleCat); len(extraKept) > 0 {
+			sess := ctx.Sess
+			ctx.AfterResponse(func() {
+				for _, e := range extraKept {
+					pushCtx, cancelPush := sess.newPushContext()
+					tree := s.keepnetItemTree(pushCtx, e, e.KeepLevel)
+					cancelPush()
+					sess.Push(4, 22, proto.Args(proto.S("61"), tree))
+				}
+			})
+			ctx.Log.Info("14/5 多钩一并入护", "rod", shortGUID(rodGUID),
+				"条数", len(extraKept), "明细", keepnetEntryDetail(extraKept))
+			// 结算卡（801）只画得下一尾，杆上又只有一个鱼模型，另几尾进护这件事
+			// 玩家在其他地方看不到，这里用一行汇总播报交代清楚：几尾、合计多重。
+			ctx.Sess.pushSystemChat(multiHookKeepChat(extraKept, s.chatLanguage()))
+		}
+		s.notifyFishKept(ctx.Sess, &kept)
+		// 稀有鱼 / 超级稀有鱼鱼种数奖座**不在这里判定**：官方结算界面（801）在
+		// 玩家选择入护或放生之前就弹出奖座礼物卡，因此口径是「钓到过的鱼种数」，
+		// 已在 14/4 结算时按 catch_seen 判定并随 801.f4 下发（见 rarity_milestones.go）。
+		// 图鉴与 307.f16 现在同一口径：catch_log 在结算就落库，放生也点亮。
+		// 钓获礼包：入护成功后按概率当场开箱（异步，避免拖慢入护回包）。
+		s.scheduleLootBox(ctx.Sess, &kept)
+		// 本尾已在 14/4 结算事务里落 catch_log，f7 的档案快照就含它；
+		// 这里再推一次 307，让护网变化与等级旁星号（f16）在入护后立刻刷新。
+		ctx.Sess.Push2_1()
+		// 水域奖杯：这一尾可能刚好补上该水域面板的最后一种鱼。
+		//
+		// 正式判定在 14/4 结算（waterwayTrophyAfterCatch，数据源 catch_seen，
+		// 随 801.f4 来源码 6 在结算界面弹卡）。这里只在 keptInNet 时兜底重试，
+		// 幂等键保证不会重复发。
+		if keptInNet {
+			// 水域奖杯的正式判定在 14/4 结算（waterwayTrophyAfterCatch，数据源 catch_seen，
+			// 随 801.f4 来源码 6 在结算界面弹卡）。这里只是**兜底**：结算路径若发失败
+			// （物品定义读不到、DB 抖动），入护时再试一次；幂等键保证不会重复发。
+			// 真在这里补发时已经没有结算界面了，所以改走背包增量 + 系统播报。
+			if trophy, terr := s.grantWaterwayTrophy(cctx, uid, keepLevel); terr != nil {
+				ctx.Log.Warn("水域奖杯发放失败", "water", keepLevel, "err", terr)
+			} else if trophy != nil {
+				ctx.Sess.pushWaterwayTrophies([]*store.Item{trophy})
+				name := s.chatItemName(cctx, trophy.ItemID)
+				if name == "" {
+					name = trophy.ItemID
+				}
+				ctx.Sess.pushSystemChat(fmt.Sprintf(s.chatText(msgWaterwayComplete), name))
+			}
+		}
+		out := proto.Args(proto.S("61"))
+		if keptInNet {
+			out.Items = append(out.Items, s.buildPending25(&kept, st, keepLevel))
+		}
+		body, err2 := proto.EncodeValue(build800(out, proto.Null(), proto.Null()), ctx.Sess.Table())
+		if err2 != nil {
+			return nil, false
+		}
+		// 入护事务提交后再判定诱饵广度类成就（统计源是 catch_log，含本次鱼获）。
+		s.evaluateAchievements(ctx, achievementEvent{
+			Kind: evFishKept, DistinctBaits: s.distinctCatchBaits(cctx, uid),
+		})
+		return body, true
+	}
+	st.mu.Unlock()
+
+	// 无 Pending：查已入护（重复入护）→ 回该鱼快照；否则护网全量
+	if want != "" {
+		if e, err := s.DB.KeepnetGet(cctx, uid, want); err == nil && e != nil {
+			level := e.KeepLevel
+			if level == "" {
+				level = s.currentLevel(uid)
+			}
+			f25 := s.keepnetItemTree(cctx, e, level)
+			body, err2 := proto.EncodeValue(build800(proto.Args(proto.S("61"), f25), proto.Null(), proto.Null()), ctx.Sess.Table())
+			if err2 != nil {
+				return nil, false
+			}
+			return body, true
+		}
+	}
+	// 护网全量快照
+	out := proto.Args(proto.S("61"))
+	if list, err := s.DB.KeepnetList(cctx, uid); err == nil {
+		for _, e := range list {
+			level := e.KeepLevel
+			if level == "" {
+				level = s.currentLevel(uid)
+			}
+			out.Items = append(out.Items, s.keepnetItemTree(cctx, e, level))
+		}
+	}
+	body, err := proto.EncodeValue(build800(out, proto.Null(), proto.Null()), ctx.Sess.Table())
+	if err != nil {
+		return nil, false
+	}
+	return body, true
+}
+
+// keepBatchCatches 把 14/4 一并结算的其余鱼按主鱼的同一个选择入护。
+//
+// 护网满额即停：这些鱼已在 14/4 结算事务里落了 catch_log（钓到过就算），
+// 只是没能进护网；继续逐条重试没有意义，后面的鱼也一定放不进去。
+func (s *Server) keepBatchCatches(ctx context.Context, uid int64, batch []*RolledFish,
+	loc string, spot int64, bait string, capacity int64, keepLevel string, tackleCat int64) []*store.KeepnetEntry {
+	if len(batch) == 0 || s.DB == nil {
+		return nil
+	}
+	out := make([]*store.KeepnetEntry, 0, len(batch))
+	for _, f := range batch {
+		if f == nil || f.FishGUID == "" {
+			continue
+		}
+		level := keepLevel
+		if f.LocLevel != "" {
+			level = f.LocLevel
+		}
+		e := &store.KeepnetEntry{
+			EchoGUID: f.FishGUID, UID: uid, Species: f.Species, NameZh: f.Name,
+			WeightG: f.WeightG, LengthM: f.LengthM, Cat: f.Grade,
+			KeepLoc: loc, KeepSpot: spot, KeepBait: catchBaitItem(f, bait),
+			KeepLevel: level, TS: float64(time.Now().UnixNano()) / 1e9,
+			TackleCat: tackleCat,
+		}
+		kept, err := s.DB.KeepFishingCatchWithCapacity(ctx, e, f.XP, f.Silver, capacity)
+		if err != nil {
+			if errors.Is(err, store.ErrKeepnetFull) {
+				s.log.Warn("多钩额外鱼未入护：护网已满", "fish", shortGUID(f.FishGUID), "鱼种", f.Species)
+				break
+			}
+			s.log.Warn("多钩额外鱼入护失败", "fish", shortGUID(f.FishGUID), "err", err)
+			continue
+		}
+		if kept {
+			out = append(out, e)
+		}
+	}
+	return out
+}
+
+// keepnetEntryDetail 拼入护明细（鱼种/克重），仅用于日志。
+func keepnetEntryDetail(entries []*store.KeepnetEntry) string {
+	parts := make([]string, 0, len(entries))
+	for _, e := range entries {
+		if e != nil {
+			parts = append(parts, fmt.Sprintf("%s/%dg", e.Species, e.WeightG))
+		}
+	}
+	return strings.Join(parts, ",")
+}
+
+// fishingRelease 处理 14/6 放生，同时处理蓝冠鱼命名。
+// 请求形状为 args=[guid, guid, str]，最后一个字符串是鱼名。
+func (s *Server) fishingRelease(ctx *Ctx) ([]byte, bool) {
+	if !s.requireDB(ctx) {
+		return nil, false
+	}
+	uid := ctx.Sess.Userid
+	guids := deepGUIDs(ctx.Tree)
+	st := s.fishingStateForRequest(ctx)
+	st.finishMu.Lock()
+	defer st.finishMu.Unlock()
+	st.mu.Lock()
+	pending := st.Pending
+	hooked := st.Hooked
+	if pending != nil && len(guids) > 0 && !strings.EqualFold(guids[len(guids)-1], pending.FishGUID) {
+		st.mu.Unlock()
+		ctx.ReplyFailure("System.ArgumentException", s.chatText(msgReleaseFishMismatch))
+		return nil, true
+	}
+	loc := st.Loc
+	rigType := st.RigType
+	rodGUID := st.GearGuid
+	reeledIn := completedCatchPending(st)
+	st.mu.Unlock()
+	if pending != nil && hooked {
+		if err := s.finishCatchBait(ctx, pending, rodGUID, reeledIn); err != nil {
+			ctx.Log.Warn("放生鱼饵处理失败", "fish", pending.FishGUID, "err", err)
+		}
+	}
+
+	// 807.f1 的 811 礼物行：仅在本次放生真实升级且发放了礼物时非 null。
+	giftRows := proto.Null()
+	if pending != nil {
+		cctx, cancel := ctx.Sess.newPushContext()
+		defer cancel()
+		// 只有蓝冠鱼可以命名，已命名的鱼不能改名。
+		// 命名条件不满足时按普通放生处理，并记录日志。
+		if name := releaseFishName(ctx.Tree); name != "" {
+			fid := pending.NamedID
+			if fid == "" {
+				fid = pending.FishGUID
+			}
+			if ok, why := canNameFish(cctx, s.DB, pending.Grade, fid); ok {
+				if ok2, why2 := s.insertNamedFish(cctx, uid, pending, fid, name, loc); ok2 {
+					st.mu.Lock()
+					pending.Name = strings.TrimSpace(name)
+					pending.NamedID = fid
+					st.mu.Unlock()
+					ctx.Log.Info("蓝冠命名成功", "鱼种", pending.Species, "重量", pending.WeightG, "名字", pending.Name)
+				} else {
+					ctx.Log.Warn("蓝冠命名被拒", "原因", why2, "鱼种", pending.Species, "名字", name)
+				}
+			} else {
+				ctx.Log.Warn("蓝冠命名被拒", "原因", why, "鱼种", pending.Species, "名字", name)
+			}
+		}
+		// 放生奖励：base × release_xp_ratio（默认 0.5）
+		base := pending.XP
+		if base == 0 {
+			b, _ := catchValue(pending.Species, pending.Grade, pending.WeightG)
+			base = b
+		}
+		ratio := s.tunableF("release_xp_ratio", 0.5)
+		bonus := int64(math.Round(float64(base) * ratio))
+		result, gifts, replayed, err := s.releaseCatchOnce(cctx, uid, pending.FishGUID, bonus, rigType, pending.Grade)
+		if err != nil {
+			ctx.Log.Warn("放生保存失败", "err", err)
+			ctx.ReplyFailure("System.IO.IOException", s.chatText(msgReleaseFishSaveFailed))
+			return nil, true
+		}
+		st.mu.Lock()
+		st.Pending = nil
+		st.CastActive = false
+		st.Hooked = false
+		st.Resolved = true
+		st.persist.recoverCompleted, st.persist.recoverPending = false, false
+		// 多钩：本杆其余的鱼已在 14/4 一并结算，放生主鱼就把它们按同一口径
+		// 一起放掉——逐尾写 catch-release 回执（重放不重复给经验），并补放生
+		// 经验与升级包，否则"放生 3 尾只播报 1 尾"。
+		released := st.Batch
+		st.Batch = nil
+		rodGUID := st.GearGuid
+		st.mu.Unlock()
+		var extraBonus int64
+		var extraLevel int64
+		for _, f := range released {
+			if f == nil || f.FishGUID == "" {
+				continue
+			}
+			base := f.XP
+			if base == 0 {
+				b, _ := catchValue(f.Species, f.Grade, f.WeightG)
+				base = b
+			}
+			extraReleaseBonus := int64(math.Round(float64(base) * ratio))
+			res, extraGifts, replayedExtra, err := s.releaseCatchOnce(cctx, uid, f.FishGUID, extraReleaseBonus, rigType, f.Grade)
+			if err != nil {
+				ctx.Log.Warn("14/6 多钩额外鱼放生失败", "fish", shortGUID(f.FishGUID), "err", err)
+				continue
+			}
+			if replayedExtra {
+				continue
+			}
+			if res.Bonus > 0 {
+				extraBonus += res.Bonus
+			}
+			if res.Level > extraLevel {
+				extraLevel = res.Level
+			}
+			for _, row := range extraGifts {
+				if row != nil {
+					s.pushItemUpdate(uid, row)
+				}
+			}
+		}
+		if len(released) > 0 {
+			ctx.Log.Info("14/6 多钩一并放生", "rod", shortGUID(rodGUID), "条数", len(released))
+		}
+		if extraBonus > 0 {
+			ctx.Sess.Push2_9(100, uint64(extraBonus))
+		}
+		if extraLevel > result.Level {
+			ctx.Sess.Push2_6(max(1, extraLevel-1))
+		}
+		if !replayed && pending.NamedID != "" {
+			if err := s.DB.NamedFishNoteRecatch(cctx, pending.NamedID); err != nil {
+				// 计数只用于展示，失败不阻断放生主流程。
+				ctx.Log.Warn("命名鱼重复钓获计数失败", "fish", shortGUID(pending.NamedID), "err", err)
+			}
+		}
+		if !replayed {
+			// 放生的鱼在 14/4 结算时已落 catch_log 并点亮图鉴，这里补推新档案，
+			// 让护网清空与等级旁星号立刻刷新；与放生经验是否为 0 无关。
+			ctx.Sess.Push2_1()
+		}
+		if !replayed && result.Bonus > 0 {
+			ctx.Sess.Push2_9(100, uint64(bonus))
+			if result.LevelsGained > 0 {
+				ctx.Sess.Push2_6(max(1, result.Level-1))
+			}
+		}
+		// 放生路径的升级礼物：礼物本体推 4/22 同步背包（与该路径既有
+		// Push2_9/Push2_1 同一时机）；礼物行随 807.f1（811 数组）下发，
+		// 客户端结算弹窗据此渲染"新级别礼物"卡片栈。
+		for _, row := range gifts {
+			if row != nil {
+				s.pushItemUpdate(uid, row)
+			}
+		}
+		if len(gifts) > 0 {
+			if rows, rerr := s.giftRows811Arg(cctx, result.Level, gifts); rerr != nil {
+				ctx.Log.Warn("升级礼物行构造失败（807.f1 置空）", "err", rerr)
+			} else {
+				giftRows = rows
+			}
+		}
+		s.notifyFishReleased(ctx.Sess, pending)
+		// 911 的计数在上面的放生事务里已经累加，直接读计数器装配事件；
+		// 912 仍只用本次放流鱼的档位判断。
+		rareReleased, rareErr := s.rareReleasedCount(cctx, uid)
+		if rareErr != nil {
+			// 读取故障不能当成「未达标」，否则会静默漏掉本次成就判定。
+			ctx.Log.Warn("累计放生稀有鱼计数读取失败，跳过成就判定", "uid", uid, "err", rareErr)
+		} else {
+			s.evaluateAchievements(ctx, achievementEvent{
+				Kind: evFishReleased, Grade: pending.Grade,
+				RareReleased: rareReleased,
+			})
+		}
+	}
+	// 响应 807：{null, [811礼物行], 307, null, null, null}；未升级时 f1=null
+	//（官服未升级放流样本形态，见 monitor docs/LEVEL_UP_GIFT_CARDS.md）。
+	profileCtx, cancelProfile := ctx.Sess.newPushContext()
+	clockCtx, cancelClock := ctx.Sess.newPushContext()
+	base := s.profileClockBase(clockCtx, uid)
+	cancelClock()
+	profileTree, err := s.BuildProfile307W(profileCtx, uid, base)
+	cancelProfile()
+	if err != nil {
+		profileTree = proto.Null()
+	}
+	obj807, err := wiregen.MakeObj("gnilpafigmn", map[int]*proto.Value{
+		0: proto.Null(),
+		1: giftRows,
+		2: profileTree,
+		3: proto.Null(),
+		4: proto.Null(),
+		5: proto.Null(),
+	})
+	if err != nil {
+		return nil, false
+	}
+	body, err := proto.EncodeValue(obj807, ctx.Sess.Table())
+	if err != nil {
+		return nil, false
+	}
+	return body, true
+}

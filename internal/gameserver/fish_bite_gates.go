@@ -1,0 +1,282 @@
+package gameserver
+
+import (
+	"context"
+	"math"
+)
+
+// 硬性鱼口资格门（tunable bite_gate_enabled，默认关）。
+//
+// 生态层（fishBiteEnvironmentWeight）是全软乘子：水层底线 ×0.005、总 clamp ≥0.08，
+// 荒谬组合只降权、永不剔除，还会被 weightedChoice 的全零退化捞回来。门层补上
+// 「这口饵根本钓不到这条鱼」的资格裁定，插在水域鱼种覆盖之后、饵料规则/分布/
+// 生态权重之前：
+//
+//   - G1 钓法×食性（硬剔除）：钩上实际饵是拟饵（item_def 类别 17，含路亚族与
+//     海钓铁板/飞领挂拟饵）时，鱼的生态食性 diet_json.lure 低于
+//     bite_gate_lure_diet_min 直接出候选。默认 0.30：泥鳅/鲫鱼 0.20~0.25、
+//     鲤族 0 不攻拟饵；狗鱼 2.07、江鳕 0.63、鲟族 0.30+（RF4 里 jig 钓鲟是
+//     真实玩法）照常。
+//   - G2 水层：浮钓按饵深占实测水深的比例，离开栖息带后逐渐降至
+//     bite_gate_layer_floor（默认 0.01）；水深未知时跳过。其他钓法保留
+//     ±0.15 容差，超出后权重乘地板。
+//   - G-diet 天然饵双票（默认随门开启）：生态食性表 diet_json 首次参与咬口，
+//     与攻略证据（fishing_bait_rules.txt / companion_bait_fish / loc_bait_fish）
+//     合成双票，口径沿用窝料已验证的「双票打折」语义——
+//     攻略认且生态认 → 原权重；明确禁饵或双不认 → 剔除；单边认 →
+//     ×bite_gate_diet_floor 保留小口。
+//
+// 门层不动延迟链、概率掷骰、档位采样、嘬饵/保持率；GM 指定鱼（st.Armed）
+// 在更早的分支已绕过全部判鱼。候选被剔空时返回空切片 + gateBlocked 置位，
+// 由调用方走「本轮无符合条件的鱼」重排（与空轮掷骰同一语义），且不落
+// 内置鱼池兜底。
+type biteGateConfig struct {
+	enabled     bool
+	lureDietMin float64
+	layerFloor  float64
+	dietMin     float64
+	dietFloor   float64
+}
+
+// biteGateLayerTol 是非浮钓的水层容差，也是浮钓错层过渡带的中点。
+const biteGateLayerTol = 0.15
+
+func (s *Server) biteGateConfig() biteGateConfig {
+	if s.tunableF("bite_gate_enabled", 0) != 1 {
+		return biteGateConfig{}
+	}
+	cfg := biteGateConfig{
+		enabled:     true,
+		lureDietMin: s.tunableF("bite_gate_lure_diet_min", 0.30),
+		layerFloor:  s.tunableF("bite_gate_layer_floor", 0.01),
+		dietMin:     s.tunableF("bite_gate_diet_min", 0.25),
+		dietFloor:   s.tunableF("bite_gate_diet_floor", 0.05),
+	}
+	if cfg.lureDietMin < 0 {
+		cfg.lureDietMin = 0
+	}
+	if cfg.layerFloor < 0 {
+		cfg.layerFloor = 0
+	}
+	if cfg.layerFloor > 1 {
+		cfg.layerFloor = 1
+	}
+	if cfg.dietMin < 0 {
+		cfg.dietMin = 0
+	}
+	if cfg.dietFloor < 0 {
+		cfg.dietFloor = 0
+	}
+	if cfg.dietFloor > 1 {
+		cfg.dietFloor = 1
+	}
+	return cfg
+}
+
+// biteGateBaitSet 一次判鱼里钩上饵的归类结果。
+// defsOK=false（饵定义读不到或没挂饵）时 G1/G-diet 保持中性，只剩 G2。
+type biteGateBaitSet struct {
+	defsOK  bool
+	lure    bool
+	natural []ruleBait
+}
+
+func (s *Server) biteGateBaitSet(ctx context.Context, c fishRollContext) biteGateBaitSet {
+	if s.DB == nil || len(c.baits) == 0 {
+		return biteGateBaitSet{}
+	}
+	out := biteGateBaitSet{defsOK: true}
+	for _, id := range c.baits {
+		if id == "" {
+			continue
+		}
+		b, ok := s.cachedBaitDefinition(ctx, c, id)
+		if !ok {
+			// 与 filterFishBaitSet 同口径：饵定义读不到时整体放行，不因数据缺失封鱼。
+			return biteGateBaitSet{}
+		}
+		switch b.category {
+		case 17:
+			out.lure = true
+		case 27:
+			out.natural = append(out.natural, b)
+		}
+	}
+	return out
+}
+
+// biteGateDietKeys 把天然饵映射到 diet_json 的食性键。
+// 类别 1 是杂类（香煮成饵/玉米/虾仁/贻贝肉混装），按任一命中放行生态票。
+// 未知类型返回 nil：生态票按不认处理，只看攻略证据票。
+func biteGateDietKeys(b ruleBait) []string {
+	switch b.baitType {
+	case 2, 6, 7: // 幼虫/蚯蚓水蛭/昆虫成虫
+		return []string{"worm"}
+	case 3, 4, 14, 15: // 蛙/活饵鱼/鱼片/死饵鱼
+		return []string{"fish"}
+	case 8, 9, 17: // 煮饵/颗粒/风味饵/Zig 球
+		return []string{"boilie"}
+	case 10, 11, 13: // 玉米/老虎坚果/面团与粥
+		return []string{"plant"}
+	case 12, 16: // 钩虾/海虫贝类
+		return []string{"crustacean"}
+	case 1: // 杂类：植物/煮饵/鱼虾贝任一
+		return []string{"plant", "boilie", "crustacean", "fish"}
+	}
+	return nil
+}
+
+// applyBiteGates 过滤候选鱼种：G1 剔除食性不符的，G-diet 按双票打折，
+// G2 给水层超界的乘地板。权重 ≤0 的候选直接跳过（与 filterFishBaitSet 同口径）。
+// statLoc 是统计名册 loc（本地饵证据 loc_bait_fish 按它查），兜底鱼池路径没有时传空。
+func (s *Server) applyBiteGates(ctx context.Context, keys []string, wts []float64, c fishRollContext, cfg biteGateConfig, statLoc string) ([]string, []float64) {
+	if len(keys) == 0 {
+		return keys, wts
+	}
+	baits := s.biteGateBaitSet(ctx, c)
+	target, layerKnown := s.rigWaterLayer(c)
+	floor := cfg.layerFloor
+	if c.pityEnv {
+		floor = math.Max(.05, floor)
+	}
+
+	// 天然饵双票的攻略侧材料：鱼名→规则、companion 档位、本地实证。
+	// 任一读取失败就跳过 G-diet（保持中性），G1/G2 照常。
+	dietReady := baits.defsOK && len(baits.natural) > 0
+	var names baitFishNames
+	var companion []map[string]int64
+	var local []map[string]bool
+	if dietReady {
+		var ok bool
+		if names, ok = s.cachedFishNames(ctx, c); !ok {
+			dietReady = false
+		}
+	}
+	if dietReady {
+		for _, b := range baits.natural {
+			companion = append(companion, s.cachedBaitTiers(ctx, c, b.id))
+			local = append(local, s.cachedLocalBaitEvidence(ctx, c, statLoc, b.id, b.name))
+		}
+	}
+
+	outKeys := make([]string, 0, len(keys))
+	outWts := make([]float64, 0, len(wts))
+	for i, key := range keys {
+		if wts[i] <= 0 {
+			continue
+		}
+		// 河螯虾浮钓按距底 10 cm 容差判定，缺少实测水深时跳过距离检查。
+		if key == "crawfish" && floatRigTypes[c.rigType] && layerKnown &&
+			c.measuredWaterDepthM > (float64(c.depthCM)+10)/100 {
+			continue
+		}
+		var rule fishBaitRule
+		if dietReady {
+			rule, _ = s.resolveBaitRule(ctx, names.at(statLoc, key), names.global[key])
+		}
+		// 混挂时把硬门允许归属的饵传给偏好加权及无权重时的等概率抽取。
+		if c.baitScores != nil && len(baits.natural) > 1 {
+			eligible := make([]string, 0, len(baits.natural))
+			for _, b := range baits.natural {
+				if crawfishFloatInsect(key, c, b) || (dietReady && baitBlockedByRule(rule, c, b)) {
+					continue
+				}
+				eligible = append(eligible, b.id)
+			}
+			if len(eligible) == 0 {
+				continue
+			}
+			c.baitScores[key] = baitScores{eligible: eligible}
+		}
+		p := s.cachedFishEcology(ctx, c, key)
+		diet := fishEcologyJSONMap(p.DietJSON)
+		if baits.lure && diet["lure"] < cfg.lureDietMin {
+			continue
+		}
+		if dietReady {
+			score := s.biteGateDietScore(key, diet, baits.natural, rule, companion, local, c, cfg)
+			if score <= 0 {
+				continue
+			}
+			wts[i] *= score
+		}
+		w := wts[i]
+		if layerKnown {
+			if floatRigTypes[c.rigType] {
+				// 错层达 0.30 时到地板。两端斜率为零，容差两侧的相邻调漂值连续。
+				gap := math.Max(p.LayerMin-target, target-p.LayerMax)
+				t := clampFloat(1-gap/(2*biteGateLayerTol), 0, 1)
+				w *= floor + (1-floor)*t*t*(3-2*t)
+			} else if target < p.LayerMin-biteGateLayerTol || target > p.LayerMax+biteGateLayerTol {
+				w *= floor
+			}
+		}
+		outKeys = append(outKeys, key)
+		outWts = append(outWts, w)
+	}
+	return outKeys, outWts
+}
+
+// applyForcedBaitEligibility 为饵优先预抽到的鱼种保留可归属饵集合。
+// 预抽候选已按 filterFishBaitSet 筛过；即使硬门和食性规则都关，后续
+// 混挂归属也不能落到预抽已排除的饵上。
+func (s *Server) applyForcedBaitEligibility(ctx context.Context, c fishRollContext, statLoc string) bool {
+	key := c.forcedSpecies
+	baits := s.biteGateBaitSet(ctx, c)
+	if !baits.defsOK || len(baits.natural) <= 1 {
+		return true
+	}
+	var rule fishBaitRule
+	dietReady := false
+	if names, ok := s.cachedFishNames(ctx, c); ok {
+		rule, _ = s.resolveBaitRule(ctx, names.at(statLoc, key), names.global[key])
+		dietReady = true
+	}
+	eligible := make([]string, 0, len(baits.natural))
+	for _, b := range baits.natural {
+		if crawfishFloatInsect(key, c, b) || (dietReady && baitBlockedByRule(rule, c, b)) {
+			continue
+		}
+		eligible = append(eligible, b.id)
+	}
+	if len(eligible) == 0 {
+		return false
+	}
+	c.baitScores[key] = baitScores{eligible: eligible}
+	return true
+}
+
+// biteGateDietScore 天然饵双票：返回 0（剔除）/ dietFloor（单票）/ 1（双票）。
+// 多饵/多钩取最好的一票；明确禁饵保持整组剔除，不符合「底钓只吃」的饵
+// 只跳过该饵，不连坐同杆其它合法饵。
+func (s *Server) biteGateDietScore(key string, diet map[string]float64,
+	baits []ruleBait, r fishBaitRule, companion []map[string]int64, local []map[string]bool, c fishRollContext, cfg biteGateConfig) float64 {
+	best := 0.0
+	for j, b := range baits {
+		if crawfishFloatInsect(key, c, b) {
+			continue
+		}
+		if baitDeniedByRule(r, b) {
+			return 0
+		}
+		if bottomRigTypes[c.rigType] && len(r.bottomOnly) > 0 && !b.matchesAny(r.bottomOnly) {
+			continue
+		}
+		allowed := b.matchesAny(r.allow)
+		evidence := allowed || companion[j][key] > 0 || local[j][key]
+		ecology := false
+		for _, dk := range biteGateDietKeys(b) {
+			if diet[dk] >= cfg.dietMin {
+				ecology = true
+				break
+			}
+		}
+		switch {
+		case evidence && ecology:
+			return 1
+		case evidence || ecology:
+			best = math.Max(best, cfg.dietFloor)
+		}
+	}
+	return best
+}

@@ -1,0 +1,431 @@
+package gameserver
+
+import (
+	"context"
+	"database/sql"
+	"errors"
+	"fmt"
+	"time"
+
+	"rf4server/internal/store"
+)
+
+// 经济、库存、邮件和买断功能共用的原子事务原语。
+//
+// store.DB 只允许一个 SQLite 连接。事务持有时不能调用任何 store.DB 方法，
+// 文件内读写直接使用 *sql.Tx；依赖 item_def 的只读准备在开启事务前完成。
+
+var errInsufficientFunds = errors.New("余额不足")
+
+func beginEconomyTx(ctx context.Context, db *store.DB) (*sql.Tx, error) {
+	if db == nil || db.SQL == nil {
+		return nil, errors.New("数据库未初始化")
+	}
+	return db.SQL.BeginTx(ctx, nil)
+}
+
+// nextFreeSlotTx 在事务内取容器的下一个空闲槽位。不能复用 store.NextFreeSlot：
+// 它走 d.SQL，单连接模式下会与未提交事务互相等待。
+func nextFreeSlotTx(ctx context.Context, tx *sql.Tx, uid int64, container string) (int64, error) {
+	var next int64
+	err := tx.QueryRowContext(ctx,
+		`SELECT COALESCE(MAX(slot),-1)+1 FROM item WHERE uid=? AND container=?`,
+		uid, container).Scan(&next)
+	return next, err
+}
+
+func ensureProfileTx(ctx context.Context, tx *sql.Tx, uid int64) error {
+	// 先取写锁，避免 DEFERRED 事务在 SELECT 墓碑后再升级写锁；空更新不改变数据。
+	res, err := tx.ExecContext(ctx, `UPDATE profile SET uid=uid WHERE uid=?`, uid)
+	if err != nil {
+		return err
+	}
+	n, err := res.RowsAffected()
+	if err != nil {
+		return err
+	}
+	if n > 0 {
+		return nil
+	}
+	deleted, err := store.PlayerDeletionTombstoned(ctx, tx, uid)
+	if err != nil {
+		return err
+	}
+	if deleted {
+		return store.ErrPlayerDeleted
+	}
+	now := float64(time.Now().Unix())
+	_, err = tx.ExecContext(ctx, `
+		INSERT INTO profile(uid, name, created_ts, updated_ts)
+		VALUES(?, ?, ?, ?) ON CONFLICT (uid) DO NOTHING`,
+		uid, fmt.Sprintf("player_%d", uid), now, now)
+	return err
+}
+
+func addTxnTx(ctx context.Context, tx *sql.Tx, uid int64, kind, itemID, guid string,
+	silverDelta, goldDelta int64, note string) error {
+	var itemArg, guidArg any
+	if itemID != "" {
+		itemArg = itemID
+	}
+	if guid != "" {
+		guidArg = guid
+	}
+	_, err := tx.ExecContext(ctx, `
+		INSERT INTO txn(uid, ts, kind, item_id, guid, silver_delta, gold_delta, note)
+		VALUES(?,?,?,?,?,?,?,?)`,
+		uid, float64(time.Now().Unix()), kind, itemArg, guidArg, silverDelta, goldDelta, note)
+	return err
+}
+
+// applyWalletTx 原子更新余额并写流水。条件 UPDATE 避免并发覆盖，负余额由 SQL 拒绝。
+func applyWalletTx(ctx context.Context, tx *sql.Tx, uid, silverDelta, goldDelta int64,
+	kind, itemID, guid, note string) error {
+	if err := ensureProfileTx(ctx, tx, uid); err != nil {
+		return err
+	}
+	res, err := tx.ExecContext(ctx, `
+		UPDATE profile
+		SET silver=silver+?, gold=gold+?, updated_ts=?
+		WHERE uid=? AND silver+?>=0 AND gold+?>=0`,
+		silverDelta, goldDelta, float64(time.Now().Unix()), uid, silverDelta, goldDelta)
+	if err != nil {
+		return err
+	}
+	n, err := res.RowsAffected()
+	if err != nil {
+		return err
+	}
+	if n != 1 {
+		return errInsufficientFunds
+	}
+	return addTxnTx(ctx, tx, uid, kind, itemID, guid, silverDelta, goldDelta, note)
+}
+
+func getItemTx(ctx context.Context, tx *sql.Tx, guid string) (*store.Item, error) {
+	return store.ScanItem(tx.QueryRowContext(ctx,
+		`SELECT `+store.ItemCols+` FROM item WHERE guid=?`, guid))
+}
+
+func getOwnedItemTx(ctx context.Context, tx *sql.Tx, uid int64, guid string) (*store.Item, error) {
+	return store.ScanItem(tx.QueryRowContext(ctx,
+		`SELECT `+store.ItemCols+` FROM item WHERE guid=? AND uid=?`, guid, uid))
+}
+
+func listItemsTx(ctx context.Context, tx *sql.Tx, uid int64, containers []string) ([]*store.Item, error) {
+	q := `SELECT ` + store.ItemCols + ` FROM item WHERE uid=? AND container IN (?,?) ORDER BY created_ts, guid`
+	args := []any{uid}
+	if len(containers) >= 2 {
+		args = append(args, containers[0], containers[1])
+	} else if len(containers) == 1 {
+		args = append(args, containers[0], containers[0])
+	} else {
+		args = append(args, "backpack", "rig")
+	}
+	rows, err := tx.QueryContext(ctx, q, args...)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var out []*store.Item
+	for rows.Next() {
+		it, err := store.ScanItem(rows)
+		if err != nil {
+			return nil, err
+		}
+		out = append(out, it)
+	}
+	return out, rows.Err()
+}
+
+func itemDefByItemIDTx(ctx context.Context, tx *sql.Tx, itemID string) (*store.ItemDef, error) {
+	return store.LookupItemDefByItemID(ctx, tx, itemID)
+}
+
+func stackCountTx(ctx context.Context, tx *sql.Tx, it *store.Item) int64 {
+	if it == nil {
+		return 0
+	}
+	fields, err := FieldsFromJSON(it.FieldsJSON)
+	if err == nil {
+		// 通用库存读「剩余件数」：券读 dnmfciolgep，其余类别（含 metaQtyFamily
+		// 家族）读 csQty。用 itemQtyValue 会把 cat58 家族的 attrs 常量（实测 100）
+		// 当成剩余量，导致材料校验虚增、扣减后数量不动。
+		if n, ok := itemStackQtyValue(it.WireClass, fields); ok && n > 0 {
+			return int64(n)
+		}
+	}
+	if def, derr := store.LookupItemDefForItem(ctx, tx, it); derr == nil && def != nil {
+		if v, ok := defAttrU64(def, csQty); ok && v > 0 {
+			return int64(v)
+		}
+	}
+	if it.Qty > 0 {
+		return it.Qty
+	}
+	return 1
+}
+
+func insertItemTx(ctx context.Context, tx *sql.Tx, it *store.Item) error {
+	if it == nil || it.GUID == "" || it.WireClass == "" {
+		return errors.New("物品构造不完整")
+	}
+	return store.InsertItemTx(ctx, tx, it)
+}
+
+// SQLite 触发器可静默跳过写入。库存转移必须确认目标行确实写入。
+func expectOne(result sql.Result, err error) error {
+	if err != nil {
+		return err
+	}
+	n, err := result.RowsAffected()
+	if err != nil {
+		return err
+	}
+	if n != 1 {
+		return fmt.Errorf("预期写入一行，实际 %d 行", n)
+	}
+	return nil
+}
+
+// prepareNewItem 构造物品对象但不落库；事务内的 grantPreparedItemTx 负责 INSERT。
+func (s *Server) prepareNewItem(ctx context.Context, uid int64, itemID, container string,
+	units int64, explicitGUID string) (*store.Item, error) {
+	ctx = itemOwnerOnly(s.itemContext(ctx, uid), uid)
+	def, err := s.DB.GetItemDefByItemID(ctx, itemID)
+	if err != nil || def == nil {
+		return nil, fmt.Errorf("物品定义不存在: %s", itemID)
+	}
+	return s.buildItemInstance(ctx, uid, def, container, units, explicitGUID, preparedItemBuild)
+}
+
+// grantPreparedItemTx 将预处理物品入包；merge=true 时按类别语义并入已有堆。
+func grantPreparedItemTx(ctx context.Context, tx *sql.Tx, prepared *store.Item, merge bool) (*store.Item, bool, error) {
+	if prepared == nil {
+		return nil, false, errors.New("空物品")
+	}
+	ctx = itemOwnerOnly(ctx, prepared.UID)
+	def, err := itemDefByItemIDTx(ctx, tx, prepared.ItemID)
+	if err != nil {
+		return nil, false, err
+	}
+	var target *store.Item
+	if merge && countableCategories[def.Category] {
+		target, err = findStackMergeTargetTx(ctx, tx, prepared, prepared.FieldsJSON)
+		if err != nil && err != sql.ErrNoRows {
+			return nil, false, err
+		}
+	}
+	return applyPreparedItemTx(ctx, tx, prepared, target)
+}
+
+// applyPreparedItemTx 只使用本次发放在当前事务中选定的目标，未指定目标时整行插入。
+func applyPreparedItemTx(ctx context.Context, tx *sql.Tx, prepared, row *store.Item) (*store.Item, bool, error) {
+	if row == nil {
+		if err := insertItemTx(ctx, tx, prepared); err != nil {
+			return nil, false, err
+		}
+		return prepared, false, nil
+	}
+	fields, err := FieldsFromJSON(row.FieldsJSON)
+	if err != nil {
+		return nil, false, fmt.Errorf("解析旧物品堆 %s: %w", row.GUID, err)
+	}
+	cur := stackCountTx(ctx, tx, row)
+	add := prepared.Qty
+	if add < 1 {
+		add = 1
+	}
+	limit := bundleQuantityLimit(row.WireClass)
+	if cur < 0 || add > limit || cur > limit-add {
+		return nil, false, fmt.Errorf("堆叠物品数量溢出: %s", prepared.ItemID)
+	}
+	setItemQty(row.WireClass, fields, uint64(cur+add))
+	bumpCreatedTicks(fields, row.WireClass)
+	fj, ferr := FieldsToJSON(fields)
+	if ferr != nil {
+		return nil, false, ferr
+	}
+	newQty := cur + add
+	if _, err := tx.ExecContext(ctx, `
+		UPDATE item SET fields_json=?, qty=?, durability=?, workmanship=?, rig_guid=?
+		WHERE guid=? AND uid=?`,
+		fj, newQty, row.Durability, row.Workmanship, row.RigGUID, row.GUID, row.UID); err != nil {
+		return nil, false, err
+	}
+	row.FieldsJSON = fj
+	row.Qty = newQty
+	return row, true, nil
+}
+
+const crushedBoilsItemID = "crushed_boils"
+
+// stackMergeTargetQuery 限定可合并的已有堆。碎饵的 125.f0 区分原料，
+// 无来源旧堆只能与同样无来源的物品合并；发送与容量预检必须共用此条件。
+func stackMergeTargetQuery(uid int64, container, itemID, fieldsJSON string) (string, []any) {
+	query := `SELECT ` + store.ItemCols + ` FROM item WHERE uid=? AND container=? AND item_id=?`
+	args := []any{uid, container, itemID}
+	if itemID == crushedBoilsItemID {
+		query += ` AND COALESCE(json_extract(fields_json,'$[0].v'),'') =
+			COALESCE(json_extract(?,'$[0].v'),'')`
+		args = append(args, fieldsJSON)
+	}
+	return query, args
+}
+
+// findStackMergeTargetTx 按固定顺序取首堆，不因容量不足跳过它。无匹配时返回 sql.ErrNoRows。
+func findStackMergeTargetTx(ctx context.Context, tx *sql.Tx, prepared *store.Item, fieldsJSON string) (*store.Item, error) {
+	query, args := stackMergeTargetQuery(prepared.UID, prepared.Container, prepared.ItemID, fieldsJSON)
+	query += ` ORDER BY slot, created_ts, guid`
+	if prepared.Origin == nil {
+		return store.ScanItem(tx.QueryRowContext(ctx, query+" LIMIT 1", args...))
+	}
+	rows, err := tx.QueryContext(ctx, query, args...)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	for rows.Next() {
+		row, err := store.ScanItem(rows)
+		if err != nil {
+			return nil, err
+		}
+		ok, err := prepared.Origin.CanMerge(ctx, tx, row.GUID)
+		if err != nil {
+			return nil, fmt.Errorf("检查物品堆来源 %s: %w", row.GUID, err)
+		}
+		if ok {
+			return row, nil
+		}
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return nil, sql.ErrNoRows
+}
+
+// crushedBoilSource 返回碎饵 125.f0 的来源；空字符串代表无来源旧堆。
+func crushedBoilSource(fieldsJSON string) (string, bool) {
+	fields, err := FieldsFromJSON(fieldsJSON)
+	if err != nil || len(fields) == 0 {
+		return "", false
+	}
+	if fields[0].Str == nil {
+		return "", true
+	}
+	return *fields[0].Str, true
+}
+
+func consumeItemQtyTx(ctx context.Context, tx *sql.Tx, row *store.Item, n int64) (int64, error) {
+	if row == nil || row.GUID == "" {
+		return 0, errors.New("空材料")
+	}
+	have := stackCountTx(ctx, tx, row)
+	if have < 1 {
+		have = 1
+	}
+	if n < 1 {
+		n = 1
+	}
+	take := n
+	if have < take {
+		take = have
+	}
+	if have <= take {
+		if _, err := tx.ExecContext(ctx, `DELETE FROM item WHERE guid=? AND uid=?`, row.GUID, row.UID); err != nil {
+			return 0, err
+		}
+		if _, err := tx.ExecContext(ctx, `DELETE FROM container_slot WHERE guid=?`, row.GUID); err != nil {
+			return 0, err
+		}
+		if _, err := tx.ExecContext(ctx, `DELETE FROM rig_component WHERE guid=?`, row.GUID); err != nil {
+			return 0, err
+		}
+		row.Qty = 0
+		return have, nil
+	}
+	left := have - take
+	fields, err := FieldsFromJSON(row.FieldsJSON)
+	if err != nil || len(fields) == 0 {
+		if _, err := tx.ExecContext(ctx, `UPDATE item SET qty=? WHERE guid=? AND uid=?`, left, row.GUID, row.UID); err != nil {
+			return 0, err
+		}
+	} else {
+		setItemQty(row.WireClass, fields, uint64(left))
+		bumpCreatedTicks(fields, row.WireClass)
+		fj, ferr := FieldsToJSON(fields)
+		if ferr != nil {
+			return 0, ferr
+		}
+		if _, err := tx.ExecContext(ctx, `
+			UPDATE item SET fields_json=?, qty=?, durability=?, workmanship=?, rig_guid=?
+			WHERE guid=? AND uid=?`,
+			fj, left, row.Durability, row.Workmanship, row.RigGUID, row.GUID, row.UID); err != nil {
+			return 0, err
+		}
+		row.FieldsJSON = fj
+	}
+	row.Qty = left
+	return take, nil
+}
+
+func effectiveCategoryTx(ctx context.Context, tx *sql.Tx, itemID string) (int64, bool) {
+	def, err := itemDefByItemIDTx(ctx, tx, itemID)
+	if err != nil || def == nil {
+		return 0, false
+	}
+	if def.Category != bundleCategory {
+		return def.Category, true
+	}
+	if bag, ok := defAttrs(def)["nbkhfhenbag"].([]any); ok {
+		for _, ent := range bag {
+			m, _ := ent.(map[string]any)
+			inner, _ := m["cemjmlpafmc"].(string)
+			if inner != "" {
+				if di, derr := itemDefByItemIDTx(ctx, tx, inner); derr == nil && di != nil {
+					return di.Category, true
+				}
+			}
+		}
+	}
+	return def.Category, true
+}
+
+func removeItemsTx(ctx context.Context, tx *sql.Tx, uid int64, guids []string) (int64, error) {
+	seen := map[string]bool{}
+	var n int64
+	for _, g := range guids {
+		if g == "" || seen[g] {
+			continue
+		}
+		seen[g] = true
+		res, err := tx.ExecContext(ctx, `DELETE FROM item WHERE guid=? AND uid=?`, g, uid)
+		if err != nil {
+			return n, err
+		}
+		if k, _ := res.RowsAffected(); k > 0 {
+			n += k
+		}
+		if _, err := tx.ExecContext(ctx, `DELETE FROM container_slot WHERE guid=?`, g); err != nil {
+			return n, err
+		}
+		if _, err := tx.ExecContext(ctx, `DELETE FROM rig_component WHERE guid=?`, g); err != nil {
+			return n, err
+		}
+	}
+	return n, nil
+}
+
+// uniqueStrings 保持首次出现顺序，用于卖鱼/拆解/领取 GUID 去重。
+func uniqueStrings(in []string) []string {
+	out := make([]string, 0, len(in))
+	seen := make(map[string]bool, len(in))
+	for _, v := range in {
+		if v == "" || seen[v] {
+			continue
+		}
+		seen[v] = true
+		out = append(out, v)
+	}
+	return out
+}

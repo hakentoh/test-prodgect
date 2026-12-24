@@ -1,0 +1,1171 @@
+package gameserver
+
+import (
+	"context"
+	"database/sql"
+	"encoding/binary"
+	"fmt"
+	"math"
+	"strings"
+	"time"
+
+	"rf4server/internal/proto"
+	"rf4server/internal/store"
+	"rf4server/internal/wiregen"
+)
+
+// registerDynamicProtocolHandlers 注册动态协议命令。
+func registerDynamicProtocolHandlers(d *Dispatch) {
+	d.Register(12, 1, hHandThrowGroundbait) // 12/1 手抛：手里攥一团窝料直接扔进水里
+	d.Register(13, 5, hDynamicHanditemThrow)
+	d.Register(13, 6, hDynamicRigSnapshot)
+	d.Register(17, 9, hDynamicRodBreak)
+	d.Register(17, 10, hRodCutLine)
+	d.Register(17, 11, hDynamicRigSnapshot)
+	d.Register(3, 40, hDynamicRewardEntry)
+	d.Register(3, 41, hDynamicEquippedItems)
+	d.Register(1, 10, hDynamicSonar)
+
+	objRule := func(typeID uint32, class string) ResponseContractRule {
+		return ResponseContractRule{Kind: proto.KindObj, TypeIDs: []uint32{typeID}, Classes: []string{class}}
+	}
+	d.RegisterResponseContract(13, 5, objRule(805, "lmbomkliaad"))
+	d.RegisterResponseContract(13, 6, objRule(800, "dlbahppbdad"))
+	d.RegisterResponseContract(17, 9, objRule(11028, "ikmdmfoojfg"))
+	d.RegisterResponseContract(17, 10, objRule(800, "dlbahppbdad"))
+	d.RegisterResponseContract(17, 11, objRule(800, "dlbahppbdad"))
+	d.RegisterResponseContract(3, 40, objRule(2015, "enikeammfen"))
+	d.RegisterResponseContract(3, 41, ResponseContractRule{
+		Kind: proto.KindArgs, ArgCode: "61", ArgItemsAreItems: true,
+	})
+	d.RegisterResponseContract(1, 10, objRule(15003, "efnipphkbce"))
+}
+
+// hDynamicHanditemThrow 13/5 handitem/throw。
+// 请求 [手持物 Guid, olieodeoaof 投掷目标]，响应 805 lmbomkliaad。
+// 距离从目标 f0 的 f32 位模式读取；实际抛出时消耗一发已装填物。
+func hDynamicHanditemThrow(ctx *Ctx) ([]byte, bool) {
+	srv := ctx.Sess.Srv
+	if !srv.requireDB(ctx) {
+		return nil, false
+	}
+	dist := throwDistance(ctx.Tree)
+	if math.IsNaN(dist) || math.IsInf(dist, 0) {
+		dist = 20
+	}
+	if dist <= 0 {
+		dist = 0
+	} else {
+		dist = math.Max(1, math.Min(150, dist))
+	}
+
+	if srv.tunableF("handitem_throw_debug", 0) != 0 {
+		if target := findThrowTarget(ctx.Tree); target != nil {
+			ctx.Log.Info("13/5 目标原始字段", "tree", debugThrowTree(target, 0))
+		}
+	}
+	handGUID := ""
+	for _, g := range deepGUIDs(ctx.Tree) {
+		handGUID = normalizeDynamicGUID(g)
+		if handGUID != "" && handGUID != zeroGUID {
+			break
+		}
+	}
+	// 同一次读取确定投掷工具和装填引用，配方仍绑定实际消耗的子实例。
+	dbctx, cancel := ctx.Sess.newPushContext()
+	defer cancel()
+	var hand *store.Item
+	if dist > 0 && handGUID != "" && handGUID != zeroGUID {
+		if row, err := srv.DB.GetItemByGUID(dbctx, handGUID); err == nil && row != nil && row.UID == ctx.Sess.Userid {
+			hand = row
+		}
+	}
+	clientDist := dist
+	dist = srv.handitemThrowDistance(dbctx, hand, clientDist)
+	var got handitemThrowConsume
+	if loaded := handitemLoadedGUIDFromRow(hand); loaded != "" {
+		got = srv.consumeHanditemLoadedForThrow(dbctx, hand, loaded)
+	}
+	upserts, removed := got.upserts, got.removed
+	// 13/5 没有瞄准方向。用上次抛竿方向和 805.f0 的实际下发距离估算落点。
+	var land throwLanding
+	if dist > 0 {
+		if uid := ctx.Sess.Userid; uid != 0 {
+			if st := srv.stateFor(uid); st != nil {
+				st.mu.Lock()
+				land = handitemThrowLanding(st, dist, srv.tunableF("handitem_throw_fallback_yaw", 0))
+				st.mu.Unlock()
+			}
+		}
+	}
+	if got.use.Units > 0 && got.use.ItemID != "" {
+		if uid := ctx.Sess.Userid; uid != 0 {
+			st := srv.stateFor(uid)
+			if st != nil {
+				st.mu.Lock()
+				gbLoc, gbSpot := st.Loc, st.Spot
+				gbX, gbZ, gbHas, gbSrc := groundbaitThrowCell(srv, st, throwLandingIfOn(srv, land, dist != clientDist))
+				st.mu.Unlock()
+				// 落点来源进日志：窝到底记在浮标格、玩家脚下格还是算出来的格，
+				// 现场一眼能分清楚，调参不用再猜。
+				ctx.Log.Info("手持工具窝料落点", "src", gbSrc, "x", gbX, "z", gbZ,
+					"has_pos", gbHas, "dist", dist)
+				pushCtx, cancelPush := ctx.Sess.newPushContext()
+				srv.depositGroundbaitUse(pushCtx, uid, gbLoc, gbX, gbZ, gbHas, gbSpot,
+					got.use, "catapult", handitemThrowTxn(handGUID, ctx.Sess.ID, ctx.CallID))
+				cancelPush()
+			}
+		}
+	}
+	// f2 是姿态块，缺省开；f4 是抛出物实例，缺省关。客户端自己会画这一发，
+	// 额外下发实例会重复渲染，两个字段各留一个 tunable 做单变量验证。
+	withPose := srv.tunableF("handitem_throw_pose", 1) != 0
+	withProj := srv.tunableF("handitem_throw_projectile", 0) != 0
+	withLanding := srv.tunableF("handitem_throw_pose_pos", 0) != 0
+	var pose *proto.Value
+	if withPose {
+		pushCtx, cancelPush := ctx.Sess.newPushContext()
+		pose = srv.buildPose308(pushCtx, ctx.Sess.Userid)
+		cancelPush()
+		if withLanding && land.OK {
+			pose = throwLandingPose308(land)
+		}
+	} else {
+		pose = proto.Null()
+	}
+	thrown := proto.Args(proto.S("61"))
+	thrownGUID := ""
+	if pj := handitemThrowProjectile(upserts, handGUID); withProj && pj != nil {
+		thrown = proto.Args(proto.S("61"), pj)
+		thrownGUID = throwProjectileGUID(pj)
+	}
+	// 一次性自清：把抛出物 GUID 同时放进 f5 移除列表，客户端建好飞行体后
+	// 这条临时实例就不会留在弹弓弹药格里（实测缺省 0=不启用）。
+	if thrownGUID != "" && srv.tunableF("handitem_throw_selfclean", 0) != 0 {
+		removed = append(removed, thrownGUID)
+	}
+	scatter := srv.tunableF("handitem_throw_scatter", 5.0)
+	if math.IsNaN(scatter) || math.IsInf(scatter, 0) {
+		scatter = 5.0
+	}
+	scatter = math.Max(0, math.Min(100, scatter))
+	ctx.Log.Info("805 落点与抛出物", "hand", shortGUID(handGUID),
+		"dist_m", dist, "dist_client_m", clientDist, "scatter_pct", scatter,
+		"upserts", len(upserts), "removed", len(removed),
+		"pose", withPose, "pose_landing", withLanding && land.OK,
+		"land_m", fmt.Sprintf("%.2f/%.2f", land.X, land.Z),
+		"land_yaw", fmt.Sprintf("%.1f", land.YawDeg), "land_dir", land.Direction,
+		"land_ok", land.OK, "projectile", thrown.ArgCount())
+	obj, err := wiregen.MakeObj("lmbomkliaad", map[int]*proto.Value{
+		0: proto.F32(float32(dist)),
+		1: proto.F32(float32(scatter)),
+		2: pose,
+		3: proto.Args(proto.S("61"), upserts...),
+		4: thrown,
+		5: proto.GuidArr(removed),
+	})
+	if err != nil {
+		return nil, false
+	}
+	body, err := proto.EncodeValue(obj, ctx.Sess.Table())
+	if err != nil {
+		return nil, false
+	}
+	return body, true
+}
+
+// handitemThrowTxn 弹弓这一发的窝账幂等键。
+// CallID 是客户端每次连接重新编号的，只用它一定和上一次登录的早期投掷撞键：
+// 实机 13:10 三发的 call=35/36/37 与 02:55 自动实测那几发同号，饵照扣、
+// 窝账一笔没记。所以必须再带上网关分配的会话号（每次登录都不一样）。
+// throwLanding 这一发抛投的落点：世界坐标 + 朝向（度）。
+type throwLanding struct {
+	X, Y, Z   float64
+	YawDeg    float64
+	PitchDeg  float64
+	OK        bool
+	Direction string // cast=朝上次抛竿落点；fallback=没抛过竿，按兜底偏航
+}
+
+// handitemThrowLanding 算出这一发饵的落点世界坐标与朝向。三条证据：
+//  1. 805 响应没有独立坐标/角度字段，客户端读的是 f2 那个 float×5+long+int 块；
+//     同样形状的类型 325 deggnlnohoh，五个 float 的实测范围是 x[0,366.961]、
+//     y[-0.028,0.604]、z[0,462.295]、f3[-178.125,179.75]、f4[-48.125,44.875]，
+//     前两位和 z 的跨度正好是地图尺寸、后两位正好是 ±180/±45 的角，就是「坐标+朝向」。
+//  2. 客户端 13/5 请求里同一个位置块（olieodeoaof.f10）整块全零：它自己不知道落点，
+//     等服务端下发（f0 也恒报 10.0，44/65/90 三种力度的包一模一样）。
+//  3. 实机 13:48 五发、dist_force=60 四发，饵团一律朝世界原点飞；我们发的姿态块
+//     前三位是体力 0.85/0.99/0.0，落点正好落在原点附近，与观测吻合。
+//
+// 13/5 不带朝向，所以方向优先取「玩家→上次抛竿落点」，没抛过竿时用
+// handitem_throw_fallback_yaw（度，Unity 口径：0=+Z，顺时针为正）兜底。
+// 调用方必须持有 st.mu。
+func handitemThrowLanding(st *FishState, dist float64, fallbackYawDeg float64) throwLanding {
+	var out throwLanding
+	if st == nil || dist <= 0 {
+		return out
+	}
+	px, pz, ok := st.PosX, st.PosZ, st.HasPos
+	if !ok && st.HasCastPos {
+		px, pz, ok = st.CastPosX, st.CastPosZ, true
+	}
+	if !ok || math.IsNaN(px) || math.IsNaN(pz) || math.IsInf(px, 0) || math.IsInf(pz, 0) {
+		return out
+	}
+	dx, dz := 0.0, 0.0
+	out.Direction = "fallback"
+	if st.HasCastPos {
+		cx, cz := st.CastPosX-px, st.CastPosZ-pz
+		if l := math.Hypot(cx, cz); l > 0.5 && !math.IsInf(l, 0) {
+			dx, dz = cx/l, cz/l
+			out.Direction = "cast"
+		}
+	}
+	if dx == 0 && dz == 0 {
+		a := fallbackYawDeg * math.Pi / 180
+		dx, dz = math.Sin(a), math.Cos(a)
+		out.Direction = "fallback"
+	}
+	out.X, out.Z = px+dist*dx, pz+dist*dz
+	out.Y = 0
+	out.YawDeg = math.Atan2(dx, dz) * 180 / math.Pi
+	out.PitchDeg = 0
+	out.OK = true
+	return out
+}
+
+// throwLandingPose308 把落点写进 805.f2 的前五个 float（x, y, z, 偏航, 俯仰）。
+// 后四位（体力常量/世界钟 FILETIME/标志）沿用姿态块原值，改动面只有一个变量：
+// 前三位从体力值换成世界坐标。实机若证明 f2 只是姿态，把
+// handitem_throw_pose_pos 调回 0 即可原样退回。
+func throwLandingPose308(land throwLanding) *proto.Value {
+	return wiregen.MustMakeObj("pnbphpdmppe", map[int]*proto.Value{
+		0: proto.F32(float32(land.X)), 1: proto.F32(float32(land.Y)), 2: proto.F32(float32(land.Z)),
+		3: proto.F32(float32(land.YawDeg)), 4: proto.F32(float32(land.PitchDeg)),
+		5: proto.F32(11.375), 6: proto.F32(0.0),
+		7: proto.U64(uint64(proto.WindowsFiletimeNow())),
+		8: proto.U32(0),
+	})
+}
+
+func handitemThrowTxn(hand string, sessID uint64, callID uint32) string {
+	return fmt.Sprintf("catapult:%s:%d:%d", shortGUID(hand), sessID, callID)
+}
+
+// hDynamicRigSnapshot 为 13/6、17/11 返回当前容器状态的 800 全量快照。
+func hDynamicRigSnapshot(ctx *Ctx) ([]byte, bool) {
+	srv := ctx.Sess.Srv
+	if !srv.requireDB(ctx) {
+		return nil, false
+	}
+	body := srv.rigFullSnapshotBody(ctx)
+	if len(body) == 0 || body[0] != 0x01 {
+		return nil, false
+	}
+	return body, true
+}
+
+// hDynamicRodBreak 17/9 rod/break：按断件 GUID 持久化断线/断竿并回 11028。
+// 请求参数顺序为 [竿 GUID, 断件 GUID, 物理模型]；没有断件时回退到当前竿。
+// rodBreakLineOutM 从 17/9 断件上报里读实际放出的主线米数（f32，body 偏移 0x3f）。
+// 断线只该丢这段线，而不是把杯里的整卷线一起判死。
+func rodBreakLineOutM(body []byte) float64 {
+	const off = 0x3f
+	if len(body) < off+4 {
+		return 0
+	}
+	v := math.Float32frombits(binary.LittleEndian.Uint32(body[off : off+4]))
+	if v <= 0 || v > 5000 || math.IsNaN(float64(v)) {
+		return 0
+	}
+	return float64(v)
+}
+
+// rodBreakMatchesStateLocked 判断 17/9 上报的竿 GUID 是不是这个状态自己的竿。
+// fishingStateForRequest 匹配不到任何竿时会回退手持竿，多竿场景下那根竿的
+// 合法断件不能被手持竿的补判标记吞掉。调用方必须持有 st.mu。
+func rodBreakMatchesStateLocked(st *FishState, rodGUID string) bool {
+	if rodGUID == "" || rodGUID == zeroGUID {
+		return true // 客户端没给竿：只能按当前竿解释
+	}
+	return strings.EqualFold(rodGUID, st.persist.rodGUID) ||
+		strings.EqualFold(rodGUID, st.GearGuid)
+}
+
+func hDynamicRodBreak(ctx *Ctx) ([]byte, bool) {
+	srv := ctx.Sess.Srv
+	rodGUID := normalizeDynamicGUID(ctx.Tree.ArgItem(0).GuidHex())
+	brokenGUID := normalizeDynamicGUID(ctx.Tree.ArgItem(1).GuidHex())
+	if brokenGUID == zeroGUID {
+		brokenGUID = ""
+	}
+	st := srv.fishingStateForRequest(ctx)
+	if rodGUID == "" || rodGUID == zeroGUID {
+		st.mu.Lock()
+		rodGUID = normalizeDynamicGUID(st.GearGuid)
+		st.mu.Unlock()
+	}
+	if rodGUID == "" {
+		rodGUID = zeroGUID
+	}
+
+	// 已结算、等待 14/5 入护 / 14/6 放生的渔获：断件上报迟于落网（同一
+	// realtime 连接 TCP 有序，14/4 之后到达的只能是迟到/重复帧）。此刻
+	// 不再动装备，也不清鱼，否则 XP 已入账而渔获无处安放（幽灵鱼）；
+	// 回零断件结果保持 11028 形状，搏鱼中（CastActive=true）不受影响。
+	//
+	// 本尾已由服务端补判断件时（backfillDone），迟到的 17/9 是同一个物理事件
+	// 的回声：再进销毁事务就会拿旧断件 GUID 二次扣件（PR #729 评审 P1）。
+	// 这里只认明确的补判标记，不用 Resolved/CastActive/Pending 三元组泛化——
+	// 正常结算、14/12 脱钩、登录恢复之后都会出现那个组合，那些窗口里迟到的
+	// 合法 17/9 仍要按客户端上报处理（spec User Story 7）。
+	// 标记只覆盖"本轮已结束"：同竿已经挂上新鱼（Pending 非空、还没走到下一次
+	// 抛竿重置账本）时，新一尾的合法 17/9 不能被上一尾的回声标记吞掉。
+	st.mu.Lock()
+	settledPending := completedCatchPending(st)
+	serverBroke := st.Pending == nil && st.reelWear.backfillDone &&
+		rodBreakMatchesStateLocked(st, rodGUID)
+	// 补判断掉的部件与 f0 来源：迟到的 17/9 是同一物理事件回声，f1 要用
+	// 真实断件，f0 要带回钩的 StopFight 或主线的 LineBroken（P2-2 续修）。
+	// 只对"本轮补判"分支生效；已结算待入护窗口保持原处理（f0=0）。
+	echoStop := false
+	echoLineBroken := false
+	echoGUID := ""
+	if serverBroke && !settledPending {
+		echoStop = st.reelWear.backfillStopFight
+		echoLineBroken = st.reelWear.backfillLineBroken
+		echoGUID = st.reelWear.backfillBreakGUID
+	}
+	st.mu.Unlock()
+	if settledPending || serverBroke {
+		reason := "已结算渔获等待处理"
+		if serverBroke && !settledPending {
+			reason = "本轮已由服务端补判断件"
+		}
+		echo := brokenGUID
+		if serverBroke && !settledPending && echoGUID != "" {
+			if brokenGUID != "" && !strings.EqualFold(brokenGUID, echoGUID) {
+				ctx.Log.Info("17/9 回声断件 GUID 与补判记录不一致，按补判记录回包",
+					"reported", shortGUID(brokenGUID), "recorded", shortGUID(echoGUID))
+			}
+			echo = echoGUID
+		}
+		if echo == "" {
+			echo = rodGUID
+		}
+		ctx.Log.Info("17/9 忽略迟到断件上报", "rod", shortGUID(rodGUID),
+			"part", shortGUID(brokenGUID), "reason", reason,
+			"echo", shortGUID(echo), "stop", echoStop || echoLineBroken)
+		obj, berr := buildGearBreakResult(&gearBreakOutcome{
+			BrokenGUID: echo, StopFight: echoStop, LineBroken: echoLineBroken,
+		})
+		if berr != nil {
+			return nil, false
+		}
+		body, berr := proto.EncodeValue(obj, ctx.Sess.Table())
+		if berr != nil {
+			return nil, false
+		}
+		return body, true
+	}
+
+	if srv.DB != nil && rodGUID != zeroGUID && ctx.DecodeOK {
+		lineOutM := rodBreakLineOutM(ctx.Body)
+		pushCtx, cancelPush := ctx.Sess.newPushContext()
+		outcome, err := srv.breakLineOrRodWithLineOut(pushCtx, ctx.Sess.Userid, rodGUID, brokenGUID, lineOutM)
+		cancelPush()
+		if err == nil {
+			if outcome.OverloadProtected {
+				ctx.ReplyFailure("System.OperationCanceledException", srv.chatText(msgGearBreakCanceled))
+				return nil, true
+			}
+			pending := srv.applyGearBreakState(ctx, st, outcome)
+			obj, berr := buildGearBreakResult(outcome)
+			if berr != nil {
+				return nil, false
+			}
+			body, berr := proto.EncodeValue(obj, ctx.Sess.Table())
+			if berr != nil {
+				return nil, false
+			}
+			ctx.Log.Info("17/9 渔具超载", "rod", shortGUID(rodGUID), "part", outcome.BreakPart,
+				"broken", shortGUID(outcome.BrokenGUID), "line", outcome.LineBroken,
+				"comp", outcome.ComponentBroken, "reel_broken", outcome.ReelBroken,
+				"line_loss_m", outcome.LineLossM, "removed", len(outcome.RemovedGUIDs))
+			// 断件会改变竿/轮的耐久与装配状态，需要全量同步刷新客户端物品模型。
+			// 断竿时配件只是摘回背包，11028 的移除清单会让客户端先删掉本地模型，
+			// 所以刷新必须排在回包之后，否则配件要到重登才重新出现。
+			ctx.AfterResponse(func() { srv.pushGearBreakVisuals(ctx, outcome) })
+			if outcome.KeepFight {
+				// 炸轮：鱼仍咬钩，不播跑鱼提示，搏鱼继续，
+				// 等 17/9/17/10 或客户端 14/12 收尾。
+				return body, true
+			}
+			// 断件必丢鱼：11028 只表达装备损坏，另经聊天频道提示跑鱼。
+			srv.notifyFishEscape(ctx.Sess, pending, gearBreakEscapeReason(outcome))
+			return body, true
+		}
+		ctx.Log.Warn("17/9 断件处理失败", "rod", shortGUID(rodGUID), "err", err)
+	}
+	if srv.DB != nil {
+		ctx.ReplyFailure("System.InvalidOperationException", srv.chatText(msgGearBreakFailed))
+		return nil, true
+	}
+
+	// 无存储时保留原有兼容响应。
+	fallbackGUID := brokenGUID
+	if fallbackGUID == "" {
+		fallbackGUID = rodGUID
+	}
+	obj, err := wiregen.MakeObj("ikmdmfoojfg", map[int]*proto.Value{
+		0: proto.U32(0),
+		1: proto.Guid(fallbackGUID),
+		2: proto.Args(proto.S("61")),
+		3: proto.Null(),
+		4: proto.Null(),
+	})
+	if err != nil {
+		return nil, false
+	}
+	body, err := proto.EncodeValue(obj, ctx.Sess.Table())
+	if err != nil {
+		return nil, false
+	}
+	return body, true
+}
+
+// applyGearBreakState 把一次断件结果落到会话状态：停咬钩定时器、按 KeepFight
+// 决定是否清鱼、计对应失败次数，返回断件前的待结算鱼。
+// 17/9 与 14/8 补判共用同一条终态路径，避免两套清理漂移出幽灵行。
+func (s *Server) applyGearBreakState(ctx *Ctx, st *FishState, outcome *gearBreakOutcome) *RolledFish {
+	st.mu.Lock()
+	if st.biteTimer != nil {
+		st.biteTimer.Stop()
+	}
+	pending := st.Pending
+	// KeepFight（炸轮鱼还咬钩）不清鱼：客户端搏鱼继续，服务端保留 Pending/CastActive。
+	if !outcome.KeepFight {
+		st.Pending = nil
+		st.CastActive = false
+		st.Hooked = false
+		st.Resolved = true
+		// 本轮搏鱼终止：多钩队列里尚未结算的额外鱼一并作废，并复位接管标志。
+		// 否则迟到的 14/12 状态帧仍能按 GUID 认领 Extra 鱼、把 HookConfirmed
+		// 改成 true（用户实测：断钩后 f0=1/Pending 已清，Extra 鱼状态帧仍被接受）。
+		// 必须在同一把锁内清，和 Pending 的清理保持原子。
+		st.Extra = nil
+		st.HoldMulti = false
+		if !outcome.LineBroken && !outcome.ReelDamaged && !outcome.ComponentBroken {
+			st.GearGuid = ""
+		}
+	}
+	st.mu.Unlock()
+	switch {
+	case outcome.KeepFight:
+		// 鱼仍咬钩，不记跑鱼。
+	case outcome.ReelDamaged:
+		// 泄力打滑/摩擦片磨穿：鱼借线跑了。
+		s.bumpFishingCounter(ctx.Sess.Userid, "escapes")
+	case outcome.LineBroken:
+		s.bumpFishingCounter(ctx.Sess.Userid, "line_breaks")
+	case outcome.ComponentBroken:
+		// 钩/拟饵等终端件断裂：竿仍在手上，钓组摘除损坏件。
+		s.bumpFishingCounter(ctx.Sess.Userid, "component_breaks")
+	default:
+		s.bumpFishingCounter(ctx.Sess.Userid, "rod_breaks")
+	}
+	return pending
+}
+
+// pushGearBreakVisuals 刷新断件后的物品模型并补断作文案。
+// 17/9 在响应之后执行；补判没有响应，直接执行。
+// 轮子只掉耐久、不进移除清单：不把 BrokenGUID 一并推过去的话，
+// 客户端缓存停在旧耐久，玩家看不到"损坏"。
+func (s *Server) pushGearBreakVisuals(ctx *Ctx, outcome *gearBreakOutcome) {
+	if ctx == nil || ctx.Sess == nil || outcome == nil {
+		return
+	}
+	syncGUIDs := append([]string(nil), outcome.RemovedGUIDs...)
+	// 拆分子饵并回来源堆时，来源堆数量变了但客户端没有收到 4/22，
+	// 需要和移除件一起刷新，否则背包仍显示旧数量。
+	syncGUIDs = append(syncGUIDs, outcome.StackRefreshGUIDs...)
+	// 换装钩断裂时竿树内容不变（钩在宿主拟饵的 f0 钩数组里），必须把宿主
+	// 拟饵也推一遍：否则客户端搏鱼中的钩组实例仍带着已断钩，继续拉鱼、
+	// 结算时服务端会话已清 → 鱼消失，钓组页也要换饵后才刷新。
+	if g := strings.TrimSpace(outcome.HostLureGUID); g != "" {
+		syncGUIDs = append(syncGUIDs, g)
+	}
+	if g := strings.TrimSpace(outcome.BrokenGUID); g != "" {
+		syncGUIDs = append(syncGUIDs, g)
+	}
+	ctx.Sess.Push4_22Items(syncGUIDs)
+	switch {
+	case outcome.KeepFight:
+		// 官服断轮：鱼还咬着钩，只是收不动线。
+		ctx.Sess.pushSystemChat(s.chatText(msgReelBrokenHooked))
+	case outcome.ReelBroken:
+		// 轮子本体耐久归零，整体损坏。
+		ctx.Sess.pushSystemChat(s.chatText(msgReelBroken))
+	case outcome.FrictionWorn:
+		// 摩擦片磨穿、泄力失效，本体没坏，换摩擦片即可。
+		ctx.Sess.pushSystemChat(s.chatText(msgFrictionWorn))
+	}
+}
+
+// gearBreakEscapeReason 把断件结果翻译成跑鱼播报原因。
+func gearBreakEscapeReason(outcome *gearBreakOutcome) string {
+	reason := "断竿"
+	switch {
+	case outcome.ComponentBroken:
+		reason = "钓组组件断裂"
+	case outcome.ReelBroken:
+		// 轮子本体磨穿，真坏了。
+		reason = "渔线轮超载"
+	case outcome.FrictionWorn:
+		// 摩擦片磨穿、泄力失效：鱼借线跑了，轮子本体没坏。
+		reason = "泄力失效"
+	case outcome.ReelDamaged:
+		// 泄力打滑：鱼借线跑了，摩擦片只是轻微磨损。
+		reason = "泄力打滑"
+	case outcome.LineBroken && outcome.BreakPart == "leader":
+		reason = "断子线"
+	case outcome.LineBroken:
+		reason = "断主线"
+	}
+	return reason
+}
+
+// hRodCutLine 17/10 rod/cutline：玩家按 X 主动剪线。
+// 请求参数为 [竿 GUID, 本次放出的线长（米）]，响应 800 容器全量快照。
+// 语义：放出多少米就从竿上主线剩余长度里扣多少米，主线以下的前导、子线、
+// 钩、饵、拟饵、浮漂全部随线丢失；主线扣到 0 时整条消失。
+// 客户端只负责播剪线动画，物品模型仍以服务端为准。800 快照的三段语义是
+// f0 新增物品 / f1 更新物品 / f2 移除 GUID（见 buildRigSnapshot800），剪线没有新物品，
+// 所以竿和主线走 f1、剪掉的钩组走 f2。不能把整个背包塞进 f0：那会让客户端把
+// 已有物品当新物品重新入库，表现为剪掉的配件又冒出来、甚至落进背包。
+// 回包之后再补 4/21 删除和 4/22 竿线刷新，保证搏鱼中的模型也同步。
+func hRodCutLine(ctx *Ctx) ([]byte, bool) {
+	srv := ctx.Sess.Srv
+	if !srv.requireDB(ctx) {
+		return nil, false
+	}
+	snapshot := func() ([]byte, bool) {
+		body := srv.rigFullSnapshotBody(ctx)
+		if len(body) == 0 || body[0] != 0x01 {
+			return nil, false
+		}
+		return body, true
+	}
+	rodGUID, cutM := parseRodGuidInt(ctx.Tree)
+	rodGUID = normalizeDynamicGUID(rodGUID)
+	if cutM < 0 {
+		cutM = 0
+	}
+	st := srv.fishingStateForRequest(ctx)
+	if rodGUID == "" || rodGUID == zeroGUID {
+		st.mu.Lock()
+		rodGUID = normalizeDynamicGUID(st.GearGuid)
+		st.mu.Unlock()
+	}
+	st.mu.Lock()
+	inWater := st.CastActive || st.InWater
+	pending := st.Pending
+	st.mu.Unlock()
+	if rodGUID == "" || rodGUID == zeroGUID {
+		ctx.Log.Warn("17/10 剪线被拒：没有在手的鱼竿", "cut_m", cutM)
+		return snapshot()
+	}
+	// 没有放线时不接受剪线：客户端误触也不该把整套钩组清空。
+	if cutM <= 0 && !inWater {
+		ctx.Log.Info("17/10 剪线被拒：当前没有放线", "rod", shortGUID(rodGUID))
+		return snapshot()
+	}
+	pushCtx, cancelPush := ctx.Sess.newPushContext()
+	outcome, err := srv.cutLineTx(pushCtx, ctx.Sess.Userid, rodGUID, cutM)
+	cancelPush()
+	if err != nil {
+		ctx.Log.Warn("17/10 剪线失败", "rod", shortGUID(rodGUID), "cut_m", cutM, "err", err)
+		return snapshot()
+	}
+	// 线已剪断，本次抛投到此结束；线上还挂着鱼就算跑鱼。
+	st.mu.Lock()
+	if st.biteTimer != nil {
+		st.biteTimer.Stop()
+	}
+	st.Pending = nil
+	st.CastActive = false
+	st.Hooked = false
+	st.Resolved = true
+	st.InWater = false
+	st.NeedBite = false
+	resetMarineLayerLocked(st)
+	st.mu.Unlock()
+	if pending != nil {
+		srv.bumpFishingCounter(ctx.Sess.Userid, "escapes")
+		srv.notifyFishEscape(ctx.Sess, pending, "剪线跑鱼")
+	}
+	rod := shortGUID(rodGUID)
+	pushCtx, cancelPush = ctx.Sess.newPushContext()
+	left := srv.rodLineLengthLeft(pushCtx, rodGUID)
+	cancelPush()
+	ctx.Log.Info("17/10 剪线", "rod", rod, "cut_m", cutM,
+		"line_loss_m", outcome.LineLossM, "line_left", left,
+		"removed", len(outcome.RemovedGUIDs))
+	removed := append([]string(nil), outcome.RemovedGUIDs...)
+	stackRefresh := append([]string(nil), outcome.StackRefreshGUIDs...)
+	ctx.AfterResponse(func() {
+		if len(removed) > 0 {
+			ctx.Sess.Push4_21(removed)
+		}
+		if len(stackRefresh) > 0 {
+			// 与正常吃饵一致：4/22 只推变更的背包堆，不能夹带全套竿线。
+			ctx.Sess.Push4_22ItemGUIDs(stackRefresh)
+		} else {
+			ctx.Sess.Push4_22Full()
+		}
+	})
+	body, err := proto.EncodeValue(buildRigSnapshot800(nil, outcome.UpdatedTrees, removed), ctx.Sess.Table())
+	if err != nil || len(body) == 0 || body[0] != 0x01 {
+		return snapshot()
+	}
+	return body, true
+}
+
+// firstBoolValue 取请求树中的第一个 bool 参数；3/40 的第二个参数是可见性。
+func firstBoolValue(v *proto.Value) (bool, bool) {
+	if v == nil {
+		return false, false
+	}
+	if v.Kind == proto.KindBool {
+		return v.Bool, true
+	}
+	for _, it := range v.Items {
+		if got, ok := firstBoolValue(it); ok {
+			return got, true
+		}
+	}
+	for _, f := range v.Fields {
+		if got, ok := firstBoolValue(f.Val); ok {
+			return got, true
+		}
+	}
+	return false, false
+}
+
+// hDynamicRewardEntry 处理 3/40，按 guid 返回单条 2015 奖赏条目（enikeammfen）。
+// 命中库中真实奖赏物品则填 item_id/容器/数量/创建时间/名次，并把请求 bool
+// 写入 f1（可见性）；否则回显 guid（空物品 ID），不生成不存在的 systemID。
+func hDynamicRewardEntry(ctx *Ctx) ([]byte, bool) {
+	guid := zeroGUID
+	for _, g := range deepGUIDs(ctx.Tree) {
+		if n := normalizeDynamicGUID(g); n != "" {
+			guid = n
+			break
+		}
+	}
+	visibility, hasVisibility := firstBoolValue(ctx.Tree)
+	if srv := ctx.Sess.Srv; srv != nil && srv.DB != nil && guid != "" && guid != zeroGUID {
+		pushCtx, cancelPush := ctx.Sess.newPushContext()
+		row, getErr := srv.DB.GetItemByGUID(pushCtx, guid)
+		cancelPush()
+		if getErr == nil && row != nil && row.UID == ctx.Sess.Userid &&
+			row.WireClass == "enikeammfen" && row.TypeID == 2015 {
+			if hasVisibility {
+				pushCtx, cancelPush := ctx.Sess.newPushContext()
+				defer cancelPush()
+				if err := setRewardVisibility(pushCtx, srv.DB, row, visibility); err != nil {
+					ctx.Log.Error("3/40 奖赏可见性写库失败", "guid", shortGUID(guid), "err", err)
+					return nil, false
+				}
+			}
+			// 与 3/16 共用构造器：工艺/耐久/时间一律取物品行的真实值。
+			obj, merr := makeRewardEntry(row)
+			if merr == nil {
+				if body, e := proto.EncodeValue(obj, ctx.Sess.Table()); e == nil {
+					return body, true
+				}
+			}
+		}
+	}
+	// 未命中真实物品：回显 guid 的空壳，不编造时间/数值。
+	// f6/f7 仍按 float 位模式填 0，与 enikeammfen 字段语义保持一致。
+	obj, err := wiregen.MakeObj("enikeammfen", map[int]*proto.Value{
+		0:  proto.U32(0),
+		1:  proto.U32(0),
+		2:  proto.Guid(guid),
+		3:  proto.Guid(""),
+		4:  proto.U32(10),
+		5:  proto.U32(0),
+		6:  proto.F32(0),
+		7:  proto.F32(0),
+		8:  proto.U64(0),
+		9:  proto.U64(0),
+		10: proto.U32(0),
+		11: proto.Null(),
+		12: proto.Null(),
+		13: proto.U32(0),
+		14: proto.U32(0),
+	})
+	if err != nil {
+		return nil, false
+	}
+	body, err := proto.EncodeValue(obj, ctx.Sess.Table())
+	if err != nil {
+		return nil, false
+	}
+	return body, true
+}
+
+// hDynamicEquippedItems 3/41：args("61")[container=rig 的 DB 物品树]。
+func hDynamicEquippedItems(ctx *Ctx) ([]byte, bool) {
+	srv := ctx.Sess.Srv
+	if !srv.requireDB(ctx) {
+		return nil, false
+	}
+	cctx, cancel := ctx.Sess.newPushContext()
+	defer cancel()
+	rows, err := srv.DB.ListItemsByContainer(cctx, ctx.Sess.Userid, "rig")
+	if err != nil {
+		return nil, false
+	}
+	out := proto.Args(proto.S("61"))
+	for _, row := range rows {
+		tree, terr := srv.ItemToTree(cctx, row)
+		if terr != nil {
+			continue
+		}
+		out.Items = append(out.Items, tree)
+	}
+	body, err := proto.EncodeValue(out, ctx.Sess.Table())
+	if err != nil {
+		return nil, false
+	}
+	return body, true
+}
+
+// hDynamicSonar 处理 1/10，返回 15003 声呐响应并以请求水域名作为 f0。
+// 已配置水域生成 15004/15005 回声；未知或空水域返回空网格。
+func hDynamicSonar(ctx *Ctx) ([]byte, bool) {
+	key := argFirstStr(ctx.Tree)
+	c := sonarRollContext(ctx.Sess.Srv, ctx.Sess, key, time.Now())
+	pushCtx, cancelPush := ctx.Sess.newPushContext()
+	obj, err := ctx.Sess.Srv.sonarResponse(pushCtx, key, c)
+	cancelPush()
+	if err != nil {
+		return nil, false
+	}
+	body, err := proto.EncodeValue(obj, ctx.Sess.Table())
+	if err != nil {
+		return nil, false
+	}
+	return body, true
+}
+
+func sonarRollContext(srv *Server, sess *Session, key string, now time.Time) fishRollContext {
+	c := fishRollContext{uid: sess.Userid, loc: key, now: now, cache: newFishingRollCache()}
+	if st := srv.fishingState(sess.Userid); st != nil {
+		st.mu.Lock()
+		c.spot = st.Spot
+		c.rigType = st.RigType
+		c.depthCM = st.effectiveBaitDepthCMLocked(now)
+		c.lureLayer = st.LureLayer
+		c.lureAction = st.LureAction
+		c.lureMask = st.LureMotionMask
+		c.lureAtSurface = st.surfaceBiteLocked(now)
+		c.lureSpeed = st.ReelSetting
+		c.marineLayer, c.marineLayerKnown = srv.marineContextLayer(st)
+		c.skill = st.Bonus
+		if st.HasCastPos {
+			c.x, c.z, c.hasPos = st.CastPosX, st.CastPosZ, true
+		} else if st.HasPos {
+			c.x, c.z, c.hasPos = st.PosX, st.PosZ, true
+			c.playerPosOnly = true
+		}
+		c.onBoat, c.boatKnown = st.onBoatLocked(now.Unix())
+		gearGUID := st.GearGuid
+		st.mu.Unlock()
+		if gearGUID != "" && srv.DB != nil {
+			cctx, cancel := sess.newPushContext()
+			defer cancel()
+			c.baits = srv.currentBaits(cctx, gearGUID)
+			c.hook = srv.loadGearSpecForRig(cctx, srv.rigGearIDs(cctx, sess.Userid, gearGUID), gearGUID)
+		}
+	}
+	c.weather = sess.weatherAt(key, now)
+	c.happyBite = sess.currentHappyHour().BiteBonus
+	return c
+}
+
+type handitemThrowConsume struct {
+	upserts []*proto.Value
+	removed []string
+	use     groundbaitUse // 扣料成功后才按实际消耗量记窝。
+}
+
+// 扣除前保存当前子实例的配方与来源，后续补填不能改变本发的窝账。
+func (s *Server) consumeHanditemLoadedForThrow(ctx context.Context, hand *store.Item, loaded string) handitemThrowConsume {
+	var out handitemThrowConsume
+	parentGUID := hand.GUID
+	row, err := s.DB.GetItemByGUID(ctx, loaded)
+	if err != nil || row == nil {
+		if err != sql.ErrNoRows {
+			return out
+		}
+		s.setHanditemLoadedRef(ctx, parentGUID, "")
+		if parent, perr := s.DB.GetItemByGUID(ctx, parentGUID); perr == nil && parent != nil {
+			if tree, terr := s.itemTree(ctx, parent); terr == nil {
+				out.upserts = append(out.upserts, tree)
+			}
+		}
+		return out
+	}
+	if row.UID != hand.UID || row.Container != "rig" || (row.RigGUID != "" && row.RigGUID != parentGUID) {
+		return out
+	}
+	mats, merr := pvaCastMaterials(ctx, s.DB.SQL, row)
+	if merr != nil {
+		s.log.Warn("弹弓 PVA 配方读取失败", "item", row.ItemID, "loaded", shortGUID(loaded), "err", merr)
+	}
+	source := splitSourceGUID(row)
+	n := int64(1)
+	if s.tunableF("handitem_load_one", 1) != 0 {
+		n = handitemBatchSize(row.ItemID)
+	}
+	taken, cerr := s.consumeItemQtyErr(ctx, row, n)
+	if cerr != nil {
+		// 扣料没写进库就不能当这一发已经扔出去了：既不加推送，也不自动补填。
+		s.log.Warn("手持工具扣料失败，本次抛投不生效", "parent", shortGUID(parentGUID),
+			"loaded", shortGUID(loaded), "err", cerr)
+		return out
+	}
+	out.use = groundbaitUse{ItemID: row.ItemID, Units: float64(taken), GUID: loaded, Materials: mats}
+	if row.Qty > 0 {
+		if tree, terr := s.itemTree(ctx, row); terr == nil {
+			out.upserts = append(out.upserts, tree)
+		}
+		return out
+	}
+	// 用完：清引用，被消耗的子实例 guid 进 f5。
+	s.setHanditemLoadedRef(ctx, parentGUID, "")
+	out.removed = append(out.removed, loaded)
+	// 自动补一发：新子实例进 f3（客户端据此重建皮兜里的 ready 球），
+	// res.UpdatedTrees 已含装好新引用的手持物与减 1 后的背包来源堆。
+	if res := s.reloadHanditemAfterThrow(ctx, hand, row, source); res != nil {
+		out.upserts = append(out.upserts, res.AddedTrees...)
+		out.upserts = append(out.upserts, res.UpdatedTrees...)
+		out.removed = append(out.removed, res.RemovedGUIDs...)
+		return out
+	}
+	// 无来源堆可补：弹药格空，回更新后的手持物（引用已清）。
+	if parent, perr := s.DB.GetItemByGUID(ctx, parentGUID); perr == nil && parent != nil {
+		if tree, terr := s.itemTree(ctx, parent); terr == nil {
+			out.upserts = append(out.upserts, tree)
+		}
+	}
+	return out
+}
+
+// 同名窝料可以有不同配方和品质。原堆消失或旧档没有引用时停止补填。
+func (s *Server) reloadHanditemAfterThrow(ctx context.Context, hand, spent *store.Item, source string) *rigSetResult {
+	if !validRigGUID(source) || s.tunableF("handitem_load_one", 1) == 0 {
+		return nil
+	}
+	src, err := s.DB.GetItemByGUID(ctx, source)
+	if err != nil || src == nil || src.UID != hand.UID || src.ItemID != spent.ItemID ||
+		src.NumericID != spent.NumericID || src.Container != "backpack" || src.RigGUID != "" || src.Qty <= 0 {
+		return nil
+	}
+	res := s.rigSetComponent(ctx, hand.UID, hand.GUID, 0, source, 0,
+		rigSetOpts{ParentType: familyHanditem, EnforceCategory: true, HanditemFullStack: true})
+	if res.Err != nil || res.Rejected || res.MountedGUID == "" {
+		return nil
+	}
+	s.log.Info("弹弓抛后自动补填", "parent", shortGUID(hand.GUID), "item", spent.ItemID,
+		"src", shortGUID(source), "child", shortGUID(res.MountedGUID))
+	return res
+}
+
+// throwProjectileGUID 读出抛出物实例的 GUID，供 f5 自清使用。
+func throwProjectileGUID(pj *proto.Value) string {
+	if pj == nil {
+		return ""
+	}
+	i := fieldIdxByCS(pj.Class, csGUID)
+	if i < 0 || i >= len(pj.Fields) {
+		return ""
+	}
+	f := pj.Field(i)
+	return f.GuidHex()
+}
+
+// handitemThrowProjectile 复制一份「这一发抛出去的饵」：沿用装填堆的实例记录，
+// 换成新 GUID、数量 1、父件为手持工具本身。805.f4 是物品实例数组，客户端读到
+// 新实例才会生成飞行物。这条记录不落库，紧随其后的 13/6 全量快照会把它清掉，
+// 不会留在背包里。
+func handitemThrowProjectile(upserts []*proto.Value, parentGUID string) *proto.Value {
+	var src *proto.Value
+	for _, u := range upserts {
+		if u != nil && u.Kind == proto.KindObj {
+			src = u
+			break
+		}
+	}
+	if src == nil {
+		return nil
+	}
+	out := *src
+	out.Fields = append([]proto.Field(nil), src.Fields...)
+	set := func(csName, op string, apply func(*proto.Field)) {
+		i := fieldIdxByCS(src.Class, csName)
+		if i < 0 || i >= len(out.Fields) {
+			return
+		}
+		if out.Fields[i].Op == "" {
+			out.Fields[i].Op = op
+		}
+		apply(&out.Fields[i])
+	}
+	set(csGUID, "GUID16", func(f *proto.Field) { f.Hex = NewItemGUID() })
+	set(csParent, "OPTGUID", func(f *proto.Field) { f.Hex = parentGUID })
+	set(csQty, "U32", func(f *proto.Field) { f.Num = ptrU64(1) })
+	set(csCreated, "U64", func(f *proto.Field) { f.Num = ptrU64(uint64(netTicksNow())) })
+	return &out
+}
+
+func findThrowTarget(root *proto.Value) *proto.Value {
+	var target *proto.Value
+	var walk func(*proto.Value)
+	walk = func(v *proto.Value) {
+		if v == nil || target != nil {
+			return
+		}
+		if v.Kind == proto.KindObj {
+			if v.Class == "olieodeoaof" {
+				target = v
+				return
+			}
+			for i := range v.Fields {
+				walk(v.Fields[i].Val)
+			}
+			return
+		}
+		for _, it := range v.Items {
+			walk(it)
+		}
+	}
+	walk(root)
+	return target
+}
+
+func debugThrowTree(v *proto.Value, depth int) string {
+	if v == nil || depth > 3 {
+		return "…"
+	}
+	switch v.Kind {
+	case proto.KindObj:
+		fields := make([]string, 0, v.FieldCount())
+		for i := 0; i < v.FieldCount(); i++ {
+			f := v.Field(i)
+			fields = append(fields, fmt.Sprintf("f%d=%s", i, debugThrowField(f, depth+1)))
+		}
+		return fmt.Sprintf("obj(%s/%d){%s}", v.Class, v.TypeID, strings.Join(fields, " "))
+	case proto.KindArgs:
+		items := make([]string, 0, len(v.Items))
+		for _, it := range v.Items {
+			items = append(items, debugThrowTree(it, depth+1))
+		}
+		return fmt.Sprintf("args(%s)[%s]", v.ArgCodeStr(), strings.Join(items, " "))
+	case proto.KindValList, proto.KindArray:
+		items := make([]string, 0, len(v.Items))
+		for _, it := range v.Items {
+			items = append(items, debugThrowTree(it, depth+1))
+		}
+		return "list[" + strings.Join(items, " ") + "]"
+	default:
+		return fmt.Sprintf("kind:%v", v.Kind)
+	}
+}
+
+func debugThrowField(f proto.Field, depth int) string {
+	switch {
+	case f.Num != nil:
+		return fmt.Sprintf("%d/f32(%.3f)", *f.Num, proto.F32FromBits(f.U32()))
+	case f.Str != nil:
+		return fmt.Sprintf("%q", *f.Str)
+	case f.Hex != "":
+		return "guid:" + f.Hex
+	case f.Val != nil:
+		return debugThrowTree(f.Val, depth)
+	default:
+		return "null"
+	}
+}
+
+// throwDistance 从 olieodeoaof.f0 读取投掷距离。
+// 字段缺失时使用 20m；值不大于 0 时返回 0，客户端会跳过落点创建。
+func throwDistance(root *proto.Value) float64 {
+	target := findThrowTarget(root)
+	if target == nil || target.FieldCount() == 0 || target.Field(0).Num == nil {
+		return 20
+	}
+	bits := uint32(u64Of(target.Field(0).Num))
+	return float64(math.Float32frombits(bits))
+}
+
+func normalizeDynamicGUID(g string) string {
+	g = strings.ToLower(strings.ReplaceAll(g, "-", ""))
+	if len(g) == 32 && g != zeroGUID {
+		return g
+	}
+	if g == zeroGUID {
+		return zeroGUID
+	}
+	return ""
+}
+
+// 服务端修正投距且能从玩家和浮标位置推算方向时，默认按修正后的距离落账。
+// 缺少方向时不把兜底偏航当作真实朝向。显式配置 0/1 仍优先。
+func throwLandingIfOn(s *Server, land throwLanding, adjusted bool) *throwLanding {
+	defaultOn := 0.0
+	if adjusted && land.Direction == "cast" {
+		defaultOn = 1
+	}
+	if !land.OK || s.tunableF("handitem_throw_land_cell", defaultOn) == 0 {
+		return nil
+	}
+	return &land
+}
+
+// groundbaitThrowCell 决定这一份窝料记在哪一格，调用方必须持有 st.mu。
+//
+//  1. 已经有浮标落点：记在浮标那一格（实机「先打窝后抛竿」实测走的就是这条）；
+//  2. 一竿都没抛过：记在玩家自己站的格子，坐标来自 3/9 每 5 秒的世界坐标上报，
+//     实测与 14/2 落点数值逐条吻合（loc10_12 x=362.76 z=236.92 = 3/9 f0/f2）；
+//  3. 开关 handitem_throw_land_cell 打开：改用「玩家坐标 + 出手方向 + 距离」算出的格子；
+//  4. 什么都没有：has_pos=false，退化成「整个钓点一格」，按衰减系数生效。
+//
+// 返回 src 只给日志用：cast / player / computed / none。
+func groundbaitThrowCell(s *Server, st *FishState, computed *throwLanding) (float64, float64, bool, string) {
+	x, z, has, src := st.CastPosX, st.CastPosZ, st.HasCastPos, "cast"
+	if !has && s.tunableF("groundbait_throw_pos_fallback", 1) != 0 && st.HasPos {
+		x, z, has, src = st.PosX, st.PosZ, true, "player"
+	}
+	if computed != nil {
+		x, z, has, src = computed.X, computed.Z, true, "computed"
+	}
+	if !has {
+		src = "none"
+	}
+	return x, z, has, src
+}
+
+// handThrowItemGUID 取 12/1 第一个参数：被扔出去的物件实例 GUID。
+func handThrowItemGUID(root *proto.Value) string {
+	for _, g := range deepGUIDs(root) {
+		if n := normalizeDynamicGUID(g); n != "" {
+			return n
+		}
+	}
+	return ""
+}
+
+// handThrowDistance 取 obj19 olieodeoaof.f0 的本次投距。没带就当 0，
+// 不像弹弓那样兜底 20 米：手抛的距离是客户端真报上来的（实测 6.108 / 7.567 米），
+// 缺了就不该编一个出来。
+func handThrowDistance(root *proto.Value) float64 {
+	target := findThrowTarget(root)
+	if target == nil || target.FieldCount() == 0 || target.Field(0).Num == nil {
+		return 0
+	}
+	d := float64(math.Float32frombits(uint32(u64Of(target.Field(0).Num))))
+	if math.IsNaN(d) || math.IsInf(d, 0) || d < 0 {
+		return 0
+	}
+	return math.Min(d, 150)
+}
+
+// hHandThrowGroundbait 处理 12/1：手里攥一团窝料直接扔进水里，不用弹弓也不用打窝竿。
+//
+// 实测 2026-11-07 19:37 loc1_02 两发：请求 = args(被扔物件的实例 GUID, obj19 olieodeoaof)，
+// obj19 f0=f1=这一发的投距（6.108 米、7.567 米，随力度真的变，不像弹弓 13/5 的 f0 恒为 10.0），
+// f3=当前钓点字符串（loc1_02）。前一条 11/2 是快捷键绑定（hShortcutBind），与消耗无关。
+//
+// 客户端扔完只在自己本地把背包数字扣掉，服务端不接就会在下次全量快照里把这两份补回来
+// （幽灵窝料）。所以这里必须真扣一份，再把这一份记进窝账（通道 hand）。
+func hHandThrowGroundbait(ctx *Ctx) ([]byte, bool) {
+	srv := ctx.Sess.Srv
+	if !srv.requireDB(ctx) {
+		return nil, false
+	}
+	pushCtx, cancel := ctx.Sess.newPushContext()
+	defer cancel()
+	guid := handThrowItemGUID(ctx.Tree)
+	if guid == "" {
+		return nil, false
+	}
+	row, err := srv.DB.GetItemByGUID(pushCtx, guid)
+	if err != nil || row == nil || row.UID != ctx.Sess.Userid {
+		return nil, false
+	}
+	cat, known := srv.itemCategoryOf(pushCtx, row)
+	if !known || (cat != catGroundbaitMix && cat != catPVAStick) {
+		// 手抛别的物件眼下不归窝料系统管；留一行日志，下次扔别的品类能立刻认出来再接。
+		ctx.Log.Info("手抛暂不接管", "item", row.ItemID, "category", cat)
+		return nil, false
+	}
+	var materials []string
+	if cat == catPVAStick {
+		materials, err = pvaCastMaterials(pushCtx, srv.DB.SQL, row)
+		if err != nil {
+			ctx.Log.Warn("手抛 PVA 配方读取失败", "item", row.ItemID, "hand", shortGUID(guid), "err", err)
+			return nil, false
+		}
+	}
+	if _, cerr := srv.consumeItemQtyErr(pushCtx, row, 1); cerr != nil {
+		// 写库失败时背包没变，不能推送也不入窝账，交给下一发重试。
+		ctx.Log.Warn("手抛扣料失败", "item", row.ItemID, "hand", shortGUID(guid), "err", cerr)
+		return nil, false
+	}
+	// 客户端本地那一格已经少了：服务端要么更新数量要么删掉，否则重登就复活。
+	if left, lerr := srv.DB.GetItemByGUID(pushCtx, guid); lerr == nil && left != nil {
+		ctx.Sess.Push4_22ItemGUIDs([]string{guid})
+	} else {
+		ctx.Sess.Push4_21([]string{guid})
+	}
+	srv.depositHandThrownGroundbait(ctx, row.ItemID, row.GUID, materials, handThrowDistance(ctx.Tree))
+	return nil, false
+}
+
+// depositHandThrownGroundbait 把手抛出去的这一团记进窝账：通道 hand，份数缺省 1
+// （groundbait_hand_portions 可调），落点沿用弹弓那套三档选择。
+// 幂等键带 call_id：同一次请求重发只入一次账。
+func (s *Server) depositHandThrownGroundbait(ctx *Ctx, itemID, guid string, materials []string, dist float64) {
+	uid := ctx.Sess.Userid
+	st := s.stateFor(uid)
+	if st == nil {
+		return
+	}
+	portions := s.tunableF("groundbait_hand_portions", 1)
+	if portions <= 0 {
+		portions = 1
+	}
+	st.mu.Lock()
+	gbLoc, gbSpot := st.Loc, st.Spot
+	var computed *throwLanding
+	if s.tunableF("handitem_throw_land_cell", 0) != 0 && dist > 0 && st.HasPos {
+		if land := handitemThrowLanding(st, dist, s.tunableF("handitem_throw_fallback_yaw", 0)); land.OK {
+			computed = &land
+		}
+	}
+	gbX, gbZ, gbHas, gbSrc := groundbaitThrowCell(s, st, computed)
+	st.mu.Unlock()
+	if gbLoc == "" {
+		return
+	}
+	ctx.Log.Info("手抛窝料落点", "src", gbSrc, "x", gbX, "z", gbZ, "has_pos", gbHas, "dist", dist)
+	pushCtx, cancelPush := ctx.Sess.newPushContext()
+	s.depositGroundbaitUse(pushCtx, uid, gbLoc, gbX, gbZ, gbHas, gbSpot,
+		groundbaitUse{ItemID: itemID, Units: portions, GUID: guid, Materials: materials},
+		"hand", fmt.Sprintf("hand:%s:%d:%d", itemID, ctx.Sess.ID, ctx.CallID))
+	cancelPush()
+}

@@ -1,0 +1,134 @@
+name: CI
+
+# 说明：
+# 1. 本 workflow 计划设为 required status check，因此 pull_request 触发**不加 paths 过滤**：
+#    带 paths 的 workflow 在未命中的 PR 上不报告状态，required 会永远卡在 Expected。
+# 2. 交叉编译到 windows/amd64 与发布产物一致；客户端工具由 RF4HUB 仓库负责构建和测试。
+# 3. test 不跳过任何用例：仓库若有既有失败，应通过修复测试的独立 PR 恢复绿色，
+#    不允许用 -skip 或延长超时制造假绿。
+
+on:
+  pull_request:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  check:
+    name: Build & Vet
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    env:
+      GOOS: windows
+      GOARCH: amd64
+      CGO_ENABLED: "0"
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Set up Go
+        uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+          cache: true
+
+      - name: gofmt
+        run: |
+          out=$(gofmt -l cmd internal)
+          if [ -n "$out" ]; then
+            echo "以下文件未 gofmt："
+            echo "$out"
+            exit 1
+          fi
+
+      - name: go build
+        run: go build ./...
+
+      - name: go vet
+        run: go vet ./...
+
+      - name: packaging contract
+        run: |
+          for script in .github/scripts/*.sh; do
+            bash -n "$script"
+          done
+          bash .github/scripts/test-stage-windows-quickstart.sh
+          (cd tools && python3 -m unittest test_package_core.py test_select_rf4hub_release.py test_stage_rf4hub_compatibility.py test_check_release_notes.py test_package_integrated.py test_fetch_ofcm_release.py)
+
+      - name: powershell contract
+        shell: pwsh
+        run: |
+          $failed = $false
+          foreach ($file in @(
+            'tools/guard-dirs.ps1',
+            'tools/package-server.ps1',
+            'tools/run-local.ps1',
+            'tools/start-server.ps1',
+            'tools/test-guard-dirs.ps1'
+          )) {
+            $tokens = $null
+            $errors = $null
+            [System.Management.Automation.Language.Parser]::ParseFile(
+              (Resolve-Path $file),
+              [ref]$tokens,
+              [ref]$errors
+            ) | Out-Null
+            if ($errors.Count -gt 0) {
+              $errors | ForEach-Object { Write-Error "${file}: $($_.Message)" }
+              $failed = $true
+            }
+          }
+          if ($failed) { exit 1 }
+          & ./tools/test-guard-dirs.ps1
+          if (-not $?) { exit 1 }
+
+  suites:
+    name: Go tests (${{ matrix.suite }})
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        suite: [gameserver, store, other]
+    env:
+      CGO_ENABLED: "0"
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+          cache: true
+      # Each SQLite-heavy package gets a separate runner. Preserve serial
+      # package execution within a runner and include new packages automatically.
+      - name: Run suite
+        env:
+          SUITE: ${{ matrix.suite }}
+        run: |
+          set -euo pipefail
+          case "$SUITE" in
+            gameserver|store) go test -p 1 "./internal/$SUITE" ;;
+            other)
+              go list ./internal/... ./cmd/gameserver/... ./cmd/gateway/... ./cmd/seed/... > "$RUNNER_TEMP/packages"
+              grep -vxF -e rf4server/internal/gameserver -e rf4server/internal/store "$RUNNER_TEMP/packages" > "$RUNNER_TEMP/other"
+              mapfile -t packages < "$RUNNER_TEMP/other"
+              go test -p 1 "${packages[@]}"
+              ;;
+            *) exit 1 ;;
+          esac
+
+  test:
+    name: Test
+    needs: suites
+    if: always()
+    runs-on: ubuntu-latest
+    steps:
+      - name: Require every suite to succeed
+        env:
+          RESULT: ${{ needs.suites.result }}
+        run: test "$RESULT" = success
