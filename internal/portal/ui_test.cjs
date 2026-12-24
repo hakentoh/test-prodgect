@@ -49,7 +49,7 @@ test('portal and membership editor fit supported widths, DPI and long names',asy
       await page.waitForFunction(text=>document.getElementById('account_name').textContent===text,text);
       await page.locator('.local-plan button').first().waitFor();
       const before=buys;await page.locator('.local-plan button').first().click();
-      await page.waitForFunction(()=>document.getElementById('local-member-message').textContent.includes('购买成功'));assert.equal(buys,before+1);
+      await page.waitForFunction(()=>document.getElementById('local-member-message').textContent.includes('Покупка прошла'));assert.equal(buys,before+1);
      }else{
       await page.evaluate(()=>go('players'));await page.waitForFunction(()=>document.querySelector('.player-row'));
       await page.evaluate(()=>selectPlayer(42));await page.locator('#pf_membership,#pf_member_kind').waitFor();assert.equal(await page.locator('#pf_membership,#pf_member_kind').inputValue(),'2');
